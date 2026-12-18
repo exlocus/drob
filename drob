@@ -14,6 +14,7 @@ Z1_FALLBACK_TAG="v72.20260307"
 Z2_REPO="alex0310/zapret2-openwrt"
 Z2_FALLBACK_TAG="v1.0.9-r1"
 FLOWSEAL_REPO="Flowseal/zapret-discord-youtube"
+DROB_Z2_CONFIG="${DROB_Z2_CONFIG:-/etc/config/zapret2}"
 
 # Наборы доменов для проверки стратегий (из Zapret Manager, Apache-2.0).
 DROB_TEST_SUITE_URL="https://raw.githubusercontent.com/hyperion-cs/dpi-checkers/refs/heads/main/ru/tcp-16-20/suite.v2.json"
@@ -2235,25 +2236,117 @@ z2_strategy_block() {
 		}
 		/^config / { insec = 0; next }
 		insec { print }
-	' /etc/config/zapret2 2>/dev/null
+	' "$DROB_Z2_CONFIG" 2>/dev/null
+}
+
+strategy_profile() {
+	local e="$1" name="$2" lc block port proto l7 hlist
+	if [ "$e" = zapret ]; then printf 'general_tls'; return 0; fi
+	block="$(z2_strategy_block "$name")"
+	lc="$(printf '%s' "$name" | tr 'A-Z' 'a-z')"
+	port="$(printf '%s\n' "$block" | sed -n "s/^[[:space:]]*option port '\([^']*\)'.*/\1/p" | head -n 1)"
+	proto="$(printf '%s\n' "$block" | sed -n "s/^[[:space:]]*list protocol '\([^']*\)'.*/\1/p" | head -n 1)"
+	l7="$(printf '%s\n' "$block" | sed -n "s/^[[:space:]]*list filter_l7 '\([^']*\)'.*/\1/p" | tr '\n' ' ')"
+	hlist="$(printf '%s\n' "$block" | sed -n "s/^[[:space:]]*list hostlist '\([^']*\)'.*/\1/p" | tr '\n' ' ')"
+	case "$lc $hlist $l7" in
+		*discord*)
+			case "$port" in
+				*2053*|*2083*|*2087*|*2096*|*8443*) printf 'discord_media'; return 0 ;;
+			esac
+			case "$proto $l7 $port" in
+				*udp*|*stun*|*19294*|*50000*) printf 'discord_voice'; return 0 ;;
+			esac
+			printf 'discord_main'; return 0
+			;;
+	esac
+	case "$lc" in
+		*games*)
+			case "$proto $l7" in
+				*udp*) printf 'games_udp' ;;
+				*) printf 'games_tcp' ;;
+			esac
+			return 0
+			;;
+		doh_*|*dns*) printf 'dns'; return 0 ;;
+	esac
+	case "$hlist" in
+		*list_hosts_youtube*|*list_hosts_google*)
+			case "$proto $l7" in
+				*udp*|*quic*) printf 'youtube_quic' ;;
+				*) printf 'youtube_tls' ;;
+			esac
+			return 0
+			;;
+	esac
+	case "$l7" in
+		*dns*) printf 'dns'; return 0 ;;
+	esac
+	case "$proto $l7" in
+		*udp*|*quic*) printf 'general_quic'; return 0 ;;
+	esac
+	if [ "$port" = "80" ]; then printf 'general_http'; return 0; fi
+	case "$l7" in
+		*http*) printf 'general_http'; return 0 ;;
+	esac
+	printf 'general_tls'
 }
 
 strategy_category() {
-	local e="$1" name="$2" lc block
-	if [ "$e" = zapret ]; then printf 'general'; return 0; fi
-	block="$(z2_strategy_block "$name")"
-	lc="$(printf '%s' "$name" | tr 'A-Z' 'a-z')"
-	case "$lc" in
-		*discord*) printf 'discord'; return 0 ;;
-		*doh*|*dns*) printf 'dns'; return 0 ;;
-		*games*) printf 'games'; return 0 ;;
+	local p
+	p="$(strategy_profile "$1" "$2")"
+	case "$p" in
+		general_*) printf 'general' ;;
+		youtube_*) printf 'youtube' ;;
+		discord_*) printf 'discord' ;;
+		games_*) printf 'games' ;;
+		dns) printf 'dns' ;;
+		*) printf 'general' ;;
 	esac
-	case "$block" in
-		*"list hostlist 'list_hosts_discord'"*|*"filter_l7 'discord'"*) printf 'discord'; return 0 ;;
-		*"list hostlist 'list_hosts_youtube'"*|*"list hostlist 'list_hosts_google'"*) printf 'youtube'; return 0 ;;
-		*"filter_l7 'dns'"*) printf 'dns'; return 0 ;;
+}
+
+profile_test_group() {
+	case "$1" in
+		general_tls) printf 'general' ;;
+		youtube_tls) printf 'youtube' ;;
+		discord_main) printf 'discord' ;;
+		*) return 1 ;;
 	esac
-	printf 'general'
+}
+
+profile_label() {
+	case "$1" in
+		general_tls) printf 'общие TLS' ;;
+		youtube_tls) printf 'YouTube TLS' ;;
+		discord_main) printf 'Discord основной' ;;
+		discord_media) printf 'Discord media' ;;
+		discord_voice) printf 'Discord voice' ;;
+		youtube_quic) printf 'YouTube QUIC' ;;
+		general_http) printf 'общие HTTP' ;;
+		general_quic) printf 'общие QUIC' ;;
+		games_tcp) printf 'игры TCP' ;;
+		games_udp) printf 'игры UDP' ;;
+		dns) printf 'DNS' ;;
+		*) printf '%s' "$1" ;;
+	esac
+}
+
+profile_fallback() {
+	case "$1" in
+		youtube_quic) printf 'Youtube_UDP' ;;
+		discord_media) printf 'discord_media_fixed' ;;
+		discord_voice) printf 'discord_udp' ;;
+		games_tcp) printf 'games_tcp' ;;
+		games_udp) printf 'games_udp' ;;
+		*) printf '' ;;
+	esac
+}
+
+smart_need() {
+	local n
+	case "${1:-0}" in ''|*[!0-9]*) n=0 ;; *) n="$1" ;; esac
+	n=$((n * 5 / 100))
+	[ "$n" -lt 2 ] && n=2
+	printf '%s' "$n"
 }
 
 probe_entry() {
