@@ -217,6 +217,114 @@ PY
 
 test_refresh_and_parse
 
+test_strategy_integration() {
+	local out
+	out="$(
+		set_engine() { :; }
+		z2_sections() { printf 'Youtube_UDP\nfs2_Domain_TLS\n'; }
+		engine_strategy_list zapret2
+	)"
+	assert_contains "$out" "Youtube_UDP" "strategy list: обычные секции видны"
+	assert_contains "$out" "flowseal:general" "strategy list: профиль flowseal:general"
+	assert_contains "$out" "flowseal:alt" "strategy list: профиль flowseal:alt"
+	assert_not_contains "$out" "fs2_Domain_TLS" "strategy list: внутренние fs2_* скрыты"
+
+	printf 'general\n' > "$DROB_DATA_DIR/flowseal2.current"
+	out="$( z2_current_strategy() { printf 'fs2_Domain_TLS,fs2_Youtube'; }; z2_active_flowseal_id )"
+	assert_eq "$out" "general" "active flowseal: определён профиль general"
+	out="$( z2_current_strategy() { printf 'Youtube_UDP,fs2_Domain_TLS'; }; z2_active_flowseal_id || true )"
+	assert_eq "$out" "" "active flowseal: смесь с обычной секцией не считается профилем"
+	out="$( z2_current_strategy() { printf 'Youtube_UDP'; }; z2_active_flowseal_id || true )"
+	assert_eq "$out" "" "active flowseal: обычная стратегия не профиль"
+	out="$( z2_current_strategy() { printf 'fs2_Domain_TLS,fs2_Youtube'; }; engine_strategy_display zapret2 )"
+	assert_eq "$out" "flowseal:general" "strategy display: активный профиль показывается как flowseal:<id>"
+	out="$( set_engine() { :; }; fs2_apply_profile() { printf 'APPLY:%s' "$1"; }; engine_strategy_set zapret2 flowseal:alt )"
+	assert_eq "$out" "APPLY:alt" "strategy set: flowseal:alt вызывает импорт профиля"
+}
+
+test_strategy_integration
+
+test_autopick_flowseal() {
+	local out calls
+	DROB_Z2_CONFIG="$TEST_TMP/zapret2-auto.conf"
+	DROB_FS2_DIR="$TEST_TMP/fs2-auto"
+	DROB_FS2_AUTOPICK_IDS="fsgood fsbad"
+	export DROB_Z2_CONFIG DROB_FS2_DIR
+	mkdir -p "$DROB_FS2_DIR/bat" "$TEST_TMP/tmp"
+	printf 'fsgood\tgeneral\nfsbad\tgeneral (ALT)\n' > "$DROB_FS2_DIR/profiles.txt"
+	printf 'config zapret2 "main"\n' > "$DROB_Z2_CONFIG"
+
+	DROB_TEST_DOMAINS="a.test b.test c.test d.test"
+	DROB_TEST_NO_FETCH=1
+	DROB_TEST_PARALLEL=2
+	export DROB_TEST_DOMAINS DROB_TEST_NO_FETCH DROB_TEST_PARALLEL
+	rm -f "$TEST_TMP/fs_apply_calls" "$TEST_TMP/z2_desired" "$TEST_TMP/state"
+	printf current > "$TEST_TMP/state"
+	: > "$TEST_TMP/fs_apply_calls"
+
+	set_engine() { :; }
+	z2_sections() { printf 'V_circular\nv1\n'; }
+	strategy_profile() { echo general_tls; }
+	engine_installed() { return 0; }
+	engine_strategy_current() { printf 'V_circular'; }
+	engine_strategy_display() { printf 'V_circular'; }
+	engine_strategy_set() { printf '%s' "$2" > "$TEST_TMP/state"; return 0; }
+	engine_running() { return 0; }
+	engine_stop() { printf stopped > "$TEST_TMP/state"; return 0; }
+	engine_start() { printf current > "$TEST_TMP/state"; return 0; }
+	engine_restart() { return 0; }
+	sleep() { :; }
+	uci_sync_engine() { :; }
+	z2_apply_desired() { printf '%s\n' "$1" > "$TEST_TMP/z2_desired"; return 0; }
+	fs2_apply_profile() {
+		printf '%s:%s:%s\n' "$1" "${DROB_NO_RESTART:-0}" "${DROB_QUIET:-0}" >> "$TEST_TMP/fs_apply_calls"
+		if [ "$1" = fsgood ]; then printf 'flowseal_fsgood' > "$TEST_TMP/state"; else printf 'flowseal_fsbad' > "$TEST_TMP/state"; fi
+		return 0
+	}
+	smart_eval_profile() { printf -- '- 0 4 0/0 0\n' > "$6"; return 0; }
+	sleep() { :; }
+	probe_urls() {
+		local log="$2" st s i
+		st="$(cat "$TEST_TMP/state" 2>/dev/null)"
+		case "$st" in
+			stopped) s=1 ;;
+			current) s=2 ;;
+			flowseal_fsgood) s=4 ;;
+			flowseal_fsbad) s=3 ;;
+			*) s=0 ;;
+		esac
+		: > "$log"
+		i=1
+		while [ "$i" -le 4 ]; do
+			if [ "$i" -le "$s" ]; then printf '[ OK ] h%s\n' "$i" >> "$log"; else printf '[FAIL] h%s (dns)\n' "$i" >> "$log"; fi
+			i=$((i + 1))
+		done
+		printf '0' > "$log.avg"
+		printf '%s/4' "$s"
+	}
+
+	out="$(z2_smart_autopick general 2>&1)"
+	assert_contains "$out" "flowseal:fsgood" "autopick flowseal: лучший профиль выбран"
+	assert_contains "$out" "лучше композита" "autopick flowseal: зафиксировано преимущество"
+	assert_eq "$([ -f "$TEST_TMP/z2_desired" ] && echo called || echo absent)" "absent" "autopick flowseal: ZM-композит не применяется при победе профиля"
+	calls="$(cat "$TEST_TMP/fs_apply_calls")"
+	assert_contains "$calls" "fsgood:1:1" "autopick flowseal: кандидат тестируется без перезапуска и молча"
+	assert_eq "$(tail -n 1 "$TEST_TMP/fs_apply_calls")" "fsgood:0:0" "autopick flowseal: победитель применяется с перезапуском"
+	assert_eq "$(wc -l < "$TEST_TMP/fs_apply_calls" | tr -d ' ')" "3" "autopick flowseal: 2 кандидата + применение"
+
+	# Если профиль не лучше композита — применяется обычный композит.
+	rm -f "$TEST_TMP/fs_apply_calls" "$TEST_TMP/z2_desired"
+	: > "$TEST_TMP/fs_apply_calls"
+	printf current > "$TEST_TMP/state"
+	smart_eval_profile() { printf 'v1 4 4 4/4 1\n' > "$6"; return 0; }
+	out="$(z2_smart_autopick general 2>&1)"
+	assert_contains "$out" "ни один профиль не оказался лучше" "autopick flowseal: без победы профиля"
+	assert_eq "$([ -f "$TEST_TMP/z2_desired" ] && grep -qxF v1 "$TEST_TMP/z2_desired" && echo yes || echo no)" "yes" "autopick flowseal: применён обычный композит"
+	assert_eq "$(grep -c ':0:0' "$TEST_TMP/fs_apply_calls")" "0" "autopick flowseal: проигравшие профили не применяются с перезапуском"
+}
+
+test_autopick_flowseal
+
 if [ "$FAILS" -ne 0 ]; then
 	echo "FAILURES: $FAILS"
 	exit 1

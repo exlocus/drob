@@ -85,9 +85,9 @@ drob self-update              # проверить и обновить сейч�
   `general*.bat` из [Flowseal/zapret-discord-youtube](https://github.com/Flowseal/zapret-discord-youtube)
   (конвертируются в формат Zapret v1, fake-файлы подставляются из `bin/`);
 - **Flowseal 2.0 (Zapret2)**: архив `Flowseal/zapret-discord-youtube` (`main.zip`):
-  профили `general*.bat` (general, ALT, ALT2…ALT14, EXP, FAKE TLS AUTO, SIMPLE FAKE),
-  `lua/*.lua`, `bin/*.bin`, `lists/*.txt` и карта `blobs.lua`; кэш —
-  `/root/drob-data/flowseal2`;
+  профили `general*.bat` (general, ALT, ALT2…ALT14, EXP, FAKE TLS AUTO, SIMPLE FAKE)
+  как композитные стратегии `flowseal:<id>`, `lua/*.lua`, `bin/*.bin`,
+  `lists/*.txt` и карта `blobs.lua`; кэш — `/root/drob-data/flowseal2`;
 - **конфигурация Zapret2**: `files/Zapret2/zapret2` из Zapret Manager; при обновлении
   новые стратегии, blob- и list-секции добавляются с `enabled '0'`, одноимённые
   стратегии обновляются, а локальные `main`, `enabled`, пользовательские и
@@ -160,15 +160,26 @@ drob version | help
 ## Flowseal 2.0 в Zapret2
 
 `drob` разбирает `.bat`-профили [Flowseal/zapret-discord-youtube](https://github.com/Flowseal/zapret-discord-youtube)
-(формат Zapret2 / `winws2.exe`) и импортирует выбранный профиль в родные секции
-`/etc/config/zapret2`:
+(формат Zapret2 / `winws2.exe`) и представляет каждый профиль как **целостную
+композитную стратегию** `flowseal:<id>` (`flowseal:general`, `flowseal:alt`,
+`flowseal:exp`, …). Она видна в общем списке и меню стратегий Zapret2, а при
+применении импортируется в родные секции `/etc/config/zapret2`; остальные
+стратегии отключаются, поскольку профиль Flowseal уже объединяет все свои блоки
+(Domain TLS, YouTube, GooglevideoWS, Discord Voice/Media, Domain Quic).
 
 ```sh
-drob flowseal list              # general, alt, alt2, exp, simple_fake, ...
-drob flowseal apply general     # применить профиль
-drob flowseal apply exp         # переключить профиль (старые fs2_* секции заменяются)
+drob strategy list zapret2      # обычные секции + профили flowseal:<id>
+drob strategy set zapret2 flowseal:general   # применить профиль целиком
+drob strategy current zapret2   # покажет flowseal:general
+drob flowseal apply exp         # алиас: то же, что strategy set ... flowseal:exp
+drob flowseal list              # профили и число блоков в .bat
 drob flowseal refresh           # обновить каталог Flowseal 2.0 с GitHub
 ```
+
+Внутренние секции `fs2_*` скрыты из общего списка стратегий; активный профиль
+определяется по ним и отображается как `flowseal:<id>`. Если выбрать обычную
+стратегию Zapret2, она отключает блоки Flowseal; вернуться к профилю можно
+командой `strategy set zapret2 flowseal:<id>` или `flowseal apply <id>`.
 
 Что делает импорт:
 
@@ -196,6 +207,15 @@ drob flowseal refresh           # обновить каталог Flowseal 2.0 �
 IP-only блоки (`IP TLS`/`IP Quic` из `ipset-all.txt`) на роутер не переносятся,
 как и в Zapret Manager. Каталог Flowseal 2.0 обновляется вместе с
 `drob refresh strategies` / `drob refresh all` и автоматическим обновлением данных.
+
+**Участие в автоподборе.** `drob autopick zapret2 <группа|all>` после перебора
+секций Zapret Manager проверяет целые профили `flowseal:<id>` на выбранных
+проблемных группах. Профиль побеждает, если на каждой проверяемой группе
+открывает не меньше доменов, чем лучший собранный композит/текущая стратегия, и
+суммарно строго больше. Тогда применяется профиль целиком, а остальные стратегии
+отключаются. Если профиль не лучше — остаётся обычный композит. Проверку
+профилей можно отключить на один запуск переменной `DROB_FS2_AUTOPICK=0`
+(ускоряет подбор) или ограничить список `DROB_FS2_AUTOPICK_IDS="general alt"`.
 
 ## Проверка и автоподбор стратегий
 

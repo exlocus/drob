@@ -4,7 +4,7 @@
 # Based on ideas and configuration formats of Zapret Manager (Apache-2.0)
 # and zapret/zapret2 by bol-van.
 
-DROB_VERSION="1.1.0"
+DROB_VERSION="1.2.0"
 DROB_REPO="exlocus/drob"
 DROB_TMP="/tmp/drob"
 DROB_BACKUP_DIR="/root/drob-backups"
@@ -759,8 +759,8 @@ drob $DROB_VERSION — менеджер Zapret и Zapret2 для OpenWrt
   drob strategy current <engine>      текущая стратегия
   drob strategy set <engine> <name>   применить стратегию
   drob compose <engine> [names...]    собрать стратегию вручную (без имён — меню)
-  drob flowseal list                  профили Flowseal 2.0 для Zapret2
-  drob flowseal apply <профиль>       импортировать профиль Flowseal 2.0 в Zapret2
+  drob flowseal list                  профили Flowseal 2.0 (стратегии flowseal:<id>)
+  drob flowseal apply <профиль>       применить профиль (то же, что strategy set zapret2 flowseal:<id>)
   drob flowseal refresh               обновить каталог Flowseal 2.0 с GitHub
   drob test <engine> [general|youtube|discord|all] проверить текущую стратегию
   drob autopick <engine> [general|youtube|discord|all] [--synth] умный подбор
@@ -786,7 +786,9 @@ drob $DROB_VERSION — менеджер Zapret и Zapret2 для OpenWrt
 Опции: --yes (без вопросов), --quiet, --no-color, --no-pause.
 Переменные: DROB_NO_AUTO_REFRESH=1 (отключить автообновление в этом запуске),
 DROB_NO_SELF_UPDATE=1, DROB_NO_DATA_REFRESH=1, DROB_DATA_TTL, DROB_SELF_TTL.
-DROB_FS2_YTWS=ws-disorder|ws-disorder2|ws-fake|disabled (YouTube WS для Flowseal 2.0).
+DROB_FS2_YTWS=ws-disorder|ws-disorder2|ws-fake|disabled (YouTube WS для Flowseal 2.0);
+DROB_FS2_AUTOPICK=0 (не проверять профили Flowseal в autopick),
+DROB_FS2_AUTOPICK_IDS="general alt" (ограничить список профилей в autopick).
 EOF
 }
 
@@ -1473,7 +1475,7 @@ fs2_apply_profile() {
 	[ -n "$id" ] || { err "не указан профиль Flowseal 2.0"; return 1; }
 	case "$id" in *[!a-z0-9_]*) err "некорректный профиль Flowseal: $id"; return 1 ;; esac
 	if [ ! -s "$dir/profiles.txt" ] || [ ! -f "$dir/bat/$id.bat" ]; then
-		info "Загружаем каталог Flowseal 2.0…"
+		[ "${DROB_QUIET:-0}" = 1 ] || info "Загружаем каталог Flowseal 2.0…"
 		data_refresh_flowseal2 >/dev/null 2>&1 || true
 	fi
 	bat="$dir/bat/$id.bat"
@@ -1575,13 +1577,17 @@ fs2_apply_profile() {
 	if ! sh -n "$cfg" >/dev/null 2>&1; then
 		fs2_restore_failed "$backup" "$work" "конфигурация Zapret2 не прошла проверку синтаксиса"; return 1
 	fi
-	if ! engine_restart; then
-		fs2_restore_failed "$backup" "$work" "Zapret2 не перезапустился с профилем Flowseal $id"; return 1
+	if [ "${DROB_NO_RESTART:-0}" != 1 ]; then
+		if ! engine_restart; then
+			fs2_restore_failed "$backup" "$work" "Zapret2 не перезапустился с профилем Flowseal $id"; return 1
+		fi
 	fi
 	printf '%s\n' "$id" > "$DROB_DATA_DIR/flowseal2.current" 2>/dev/null || true
 	rm -rf "$work"
-	rkn_z2_reapply >/dev/null 2>&1 || true
-	ok "Профиль Flowseal 2.0 «$id» применён ($nblocks блоков): $(engine_strategy_display zapret2)"
+	if [ "${DROB_NO_RESTART:-0}" != 1 ]; then
+		rkn_z2_reapply >/dev/null 2>&1 || true
+	fi
+	[ "${DROB_QUIET:-0}" = 1 ] || ok "Стратегия Flowseal 2.0 «flowseal:$id» применена ($nblocks блоков)"
 	return 0
 }
 
@@ -1603,7 +1609,7 @@ flowseal_list_cmd() {
 	done <<EOF
 $(fs2_list_profiles 2>/dev/null)
 EOF
-	info "Применить: drob flowseal apply <профиль> · обновить: drob flowseal refresh"
+	info "Профили доступны как стратегии flowseal:<id> (strategy list/set zapret2) · обновить: drob flowseal refresh"
 }
 
 flowseal_refresh_cmd() {
@@ -3861,6 +3867,20 @@ z2_apply_named() {
 	return 0
 }
 
+z2_active_flowseal_id() {
+	local cur s fid allfs2=1
+	cur="$(z2_current_strategy 2>/dev/null)"
+	[ -n "$cur" ] || return 1
+	for s in $(printf '%s' "$cur" | tr ',' ' '); do
+		case "$s" in fs2_*) ;; *) allfs2=0 ;; esac
+	done
+	[ "$allfs2" = 1 ] || return 1
+	fid="$(cat "$DROB_DATA_DIR/flowseal2.current" 2>/dev/null)"
+	case "$fid" in ''|*[!a-z0-9_]*) return 1 ;; esac
+	[ -f "$DROB_FS2_DIR/bat/$fid.bat" ] || return 1
+	printf '%s' "$fid"
+}
+
 engine_strategy_list() {
 	set_engine "$1"
 	if [ "$1" = zapret ]; then
@@ -3869,7 +3889,16 @@ engine_strategy_list() {
 			printf '%s\n' "$n"
 		done
 	else
-		z2_sections
+		local s id nm tab
+		tab="$(printf '\t')"
+		for s in $(z2_sections); do
+			case "$s" in fs2_*) ;; *) printf '%s\n' "$s" ;; esac
+		done
+		if [ -s "$DROB_FS2_DIR/profiles.txt" ]; then
+			while IFS="$tab" read -r id nm; do
+				[ -n "$id" ] && printf 'flowseal:%s\n' "$id"
+			done < "$DROB_FS2_DIR/profiles.txt"
+		fi
 	fi
 }
 
@@ -3879,7 +3908,11 @@ engine_strategy_current() {
 }
 
 engine_strategy_display() {
-	local s
+	local s fid
+	if [ "$1" = zapret2 ]; then
+		fid="$(z2_active_flowseal_id 2>/dev/null || true)"
+		if [ -n "$fid" ]; then printf 'flowseal:%s' "$fid"; return 0; fi
+	fi
 	s="$(engine_strategy_current "$1" | tr ',' '+')"
 	[ -n "$s" ] || s="—"
 	printf '%s' "$s"
@@ -3888,7 +3921,14 @@ engine_strategy_display() {
 engine_strategy_set() {
 	local e="$1" n="$2"
 	set_engine "$e"
-	if [ "$e" = zapret ]; then z1_apply_named "$n"; else z2_apply_named "$n"; fi
+	if [ "$e" = zapret ]; then
+		z1_apply_named "$n"
+	else
+		case "$n" in
+			flowseal:*) fs2_apply_profile "${n#flowseal:}" ;;
+			*) z2_apply_named "$n" ;;
+		esac
+	fi
 }
 
 # ── Сборка стратегии вручную ─────────────────────────────────────────────────
@@ -4710,6 +4750,11 @@ z2_smart_autopick() {
 	local topfrac_general="" topfrac_youtube="" topfrac_discord=""
 	local grp prof urls cur_ok ctrl_ok cur_frac ctrl_frac res e1 e2 e3 e4 e5 bname evaluated_any=0 desired s p
 	local sections_list testable_count=0
+	local fs_profiles fs_ids fs_count fs_id fs_work fs_had_current=0 fs_orig_current="" fs_best="" fs_best_line="" fs_best_total=0 fs_allow="${DROB_FS2_AUTOPICK_IDS:-}"
+	local comp_ok_general=0 comp_ok_youtube=0 comp_ok_discord=0 comp_total_ok=0 comp_frac_general="" comp_frac_youtube="" comp_frac_discord=""
+	local fs_general_ok=0 fs_general_frac="0/0" fs_general_avg=0 fs_youtube_ok=0 fs_youtube_frac="0/0" fs_youtube_avg=0
+	local fs_discord_ok=0 fs_discord_frac="0/0" fs_discord_avg=0 fs_ok fs_avg fs_frac fs_prof_total fs_prof_avg fs_elig
+	local tab; tab="$(printf '\t')"
 	case "$target" in
 		all) want_general=1; want_youtube=1; want_discord=1 ;;
 		general) want_general=1 ;;
@@ -4947,6 +4992,142 @@ z2_smart_autopick() {
 			done
 		else
 			info "Генерация собственных стратегий отключена (DROB_SYNTH_MAX=0)"
+		fi
+	fi
+
+	# ── Flowseal 2.0: проверка целых профилей как готовых стратегий ──────────
+	if [ "$act_general" = 1 ] || [ "$act_youtube" = 1 ] || [ "$act_discord" = 1 ]; then
+		if [ "$act_general" = 1 ]; then
+			if [ "$dec_general" = KEEP ]; then comp_frac_general="$cur_frac_general"; else comp_frac_general="${selfrac_general:-$topfrac_general}"; fi
+			comp_ok_general="${comp_frac_general%%/*}"
+			comp_total_ok=$((comp_total_ok + comp_ok_general))
+		fi
+		if [ "$act_youtube" = 1 ]; then
+			if [ "$dec_youtube" = KEEP ]; then comp_frac_youtube="$cur_frac_youtube"; else comp_frac_youtube="${selfrac_youtube:-$topfrac_youtube}"; fi
+			comp_ok_youtube="${comp_frac_youtube%%/*}"
+			comp_total_ok=$((comp_total_ok + comp_ok_youtube))
+		fi
+		if [ "$act_discord" = 1 ]; then
+			if [ "$dec_discord" = KEEP ]; then comp_frac_discord="$cur_frac_discord"; else comp_frac_discord="${selfrac_discord:-$topfrac_discord}"; fi
+			comp_ok_discord="${comp_frac_discord%%/*}"
+			comp_total_ok=$((comp_total_ok + comp_ok_discord))
+		fi
+		fs_profiles="$DROB_FS2_DIR/profiles.txt"
+		if [ ! -s "$fs_profiles" ] && [ "${DROB_FS2_AUTOPICK:-1}" != 0 ]; then
+			data_refresh_flowseal2 >/dev/null 2>&1 || true
+		fi
+		if [ -s "$fs_profiles" ] && [ "${DROB_FS2_AUTOPICK:-1}" != 0 ]; then
+			fs_ids="$(awk -F '\t' '{print $1}' "$fs_profiles")"
+			if [ -n "$fs_allow" ]; then
+				local fs_all="$fs_ids"
+				fs_ids=""
+				for fs_id in $fs_all; do
+					case " $fs_allow " in *" $fs_id "*) fs_ids="${fs_ids:+$fs_ids }$fs_id" ;; esac
+				done
+			fi
+			fs_count="$(printf '%s\n' $fs_ids | grep -c .)"
+			info "Flowseal 2.0: проверяем профили как готовые стратегии (${fs_count})…"
+			if [ -f "$DROB_DATA_DIR/flowseal2.current" ]; then
+				fs_had_current=1
+				fs_orig_current="$(cat "$DROB_DATA_DIR/flowseal2.current" 2>/dev/null)"
+			fi
+			fs_work="$DROB_TMP/fs2-autopick.$$"
+			rm -rf "$fs_work"; mkdir -p "$fs_work"
+			: > "$fs_work/results"; : > "$fs_work/eligible"
+			for fs_id in $fs_ids; do
+				case "$fs_id" in ''|*[!a-z0-9_]*) continue ;; esac
+				if [ -n "$fs_allow" ]; then
+					case " $fs_allow " in *" $fs_id "*) ;; *) continue ;; esac
+				fi
+				info "Flowseal flowseal:$fs_id…"
+				if ! ( DROB_QUIET=1 DROB_NO_RESTART=1; fs2_apply_profile "$fs_id" ) >/dev/null 2>&1; then
+					err "Flowseal $fs_id: не применился"
+					printf '%s\t0\t0\t0/0\t0/0\t0/0\n' "$fs_id" >> "$fs_work/results"
+					continue
+				fi
+				if ! engine_restart >/dev/null 2>&1; then
+					err "Flowseal $fs_id: не запустился"
+					printf '%s\t0\t0\t0/0\t0/0\t0/0\n' "$fs_id" >> "$fs_work/results"
+					continue
+				fi
+				fs_general_ok=0; fs_general_frac="0/0"; fs_general_avg=0
+				fs_youtube_ok=0; fs_youtube_frac="0/0"; fs_youtube_avg=0
+				fs_discord_ok=0; fs_discord_frac="0/0"; fs_discord_avg=0
+				if [ "$act_general" = 1 ]; then
+					fs_frac="$(probe_urls "$url_general" "$fs_work/$fs_id-general.log")"
+					fs_ok="${fs_frac%%/*}"; fs_avg="$(cat "$fs_work/$fs_id-general.log.avg" 2>/dev/null || echo 0)"
+					fs_general_ok="${fs_ok:-0}"; fs_general_frac="$fs_frac"; fs_general_avg="${fs_avg:-0}"
+					test_print_score "flowseal:$fs_id [основные]" "$fs_frac" "$fs_avg"
+					{ printf '\n=== Flowseal %s [основные, %s, avg=%sms] ===\n' "$fs_id" "$fs_frac" "${fs_avg:-0}"; cat "$fs_work/$fs_id-general.log" 2>/dev/null; } >> "$log"
+				fi
+				if [ "$act_youtube" = 1 ]; then
+					fs_frac="$(probe_urls "$url_youtube" "$fs_work/$fs_id-youtube.log")"
+					fs_ok="${fs_frac%%/*}"; fs_avg="$(cat "$fs_work/$fs_id-youtube.log.avg" 2>/dev/null || echo 0)"
+					fs_youtube_ok="${fs_ok:-0}"; fs_youtube_frac="$fs_frac"; fs_youtube_avg="${fs_avg:-0}"
+					test_print_score "flowseal:$fs_id [YouTube]" "$fs_frac" "$fs_avg"
+					{ printf '\n=== Flowseal %s [YouTube, %s, avg=%sms] ===\n' "$fs_id" "$fs_frac" "${fs_avg:-0}"; cat "$fs_work/$fs_id-youtube.log" 2>/dev/null; } >> "$log"
+				fi
+				if [ "$act_discord" = 1 ]; then
+					fs_frac="$(probe_urls "$url_discord" "$fs_work/$fs_id-discord.log")"
+					fs_ok="${fs_frac%%/*}"; fs_avg="$(cat "$fs_work/$fs_id-discord.log.avg" 2>/dev/null || echo 0)"
+					fs_discord_ok="${fs_ok:-0}"; fs_discord_frac="$fs_frac"; fs_discord_avg="${fs_avg:-0}"
+					test_print_score "flowseal:$fs_id [Discord]" "$fs_frac" "$fs_avg"
+					{ printf '\n=== Flowseal %s [Discord, %s, avg=%sms] ===\n' "$fs_id" "$fs_frac" "${fs_avg:-0}"; cat "$fs_work/$fs_id-discord.log" 2>/dev/null; } >> "$log"
+				fi
+				fs_prof_total=0; fs_prof_avg=0; fs_elig=1
+				if [ "$act_general" = 1 ]; then
+					fs_prof_total=$((fs_prof_total + fs_general_ok)); fs_prof_avg=$((fs_prof_avg + fs_general_avg))
+					[ "$fs_general_ok" -lt "$comp_ok_general" ] && fs_elig=0
+				fi
+				if [ "$act_youtube" = 1 ]; then
+					fs_prof_total=$((fs_prof_total + fs_youtube_ok)); fs_prof_avg=$((fs_prof_avg + fs_youtube_avg))
+					[ "$fs_youtube_ok" -lt "$comp_ok_youtube" ] && fs_elig=0
+				fi
+				if [ "$act_discord" = 1 ]; then
+					fs_prof_total=$((fs_prof_total + fs_discord_ok)); fs_prof_avg=$((fs_prof_avg + fs_discord_avg))
+					[ "$fs_discord_ok" -lt "$comp_ok_discord" ] && fs_elig=0
+				fi
+				printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$fs_id" "$fs_prof_total" "$fs_prof_avg" "$fs_general_frac" "$fs_youtube_frac" "$fs_discord_frac" >> "$fs_work/results"
+				if [ "$fs_elig" = 1 ] && [ "$fs_prof_total" -gt "$comp_total_ok" ]; then
+					printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$fs_id" "$fs_prof_total" "$fs_prof_avg" "$fs_general_frac" "$fs_youtube_frac" "$fs_discord_frac" >> "$fs_work/eligible"
+				fi
+			done
+			# вернуть исходный конфиг после перебора профилей
+			cp -f "$bak" "$DROB_Z2_CONFIG" 2>/dev/null || true
+			rm -f /tmp/.uci/zapret2 2>/dev/null || true
+			if [ "$fs_had_current" = 1 ]; then
+				printf '%s\n' "$fs_orig_current" > "$DROB_DATA_DIR/flowseal2.current" 2>/dev/null || true
+			else
+				rm -f "$DROB_DATA_DIR/flowseal2.current" 2>/dev/null || true
+			fi
+			if [ -s "$fs_work/eligible" ]; then
+				fs_best_line="$(awk -F '\t' 'BEGIN { best = ""; bo = -1; ba = 0 } { if (best == "" || $2 + 0 > bo || ($2 + 0 == bo && $3 + 0 < ba)) { best = $0; bo = $2 + 0; ba = $3 + 0 } } END { print best }' "$fs_work/eligible")"
+				fs_best="$(printf '%s' "$fs_best_line" | cut -f1)"
+				fs_best_total="$(printf '%s' "$fs_best_line" | cut -f2)"
+				ok "Flowseal flowseal:$fs_best лучше композита ($fs_best_total открыто против $comp_total_ok)"
+				info "Применяем стратегию flowseal:$fs_best (остальные стратегии будут отключены)…"
+				if ! fs2_apply_profile "$fs_best"; then
+					err "не удалось применить flowseal:$fs_best — восстанавливаем прежнюю конфигурацию"
+					cp -f "$bak" "$DROB_Z2_CONFIG" 2>/dev/null || true
+					rm -f /tmp/.uci/zapret2 2>/dev/null || true
+					uci_sync_engine 2>/dev/null || true
+					engine_restart >/dev/null 2>&1 || true
+					rm -rf "$fs_work"; rm -f "$bak"; SMART_BAK=""
+					trap - INT TERM HUP 2>/dev/null || true
+					return 1
+				fi
+				rm -rf "$fs_work"; rm -f "$bak"; SMART_BAK=""
+				trap - INT TERM HUP 2>/dev/null || true
+				heading "Итог умного подбора"
+				kv_chain "Стратегия" "flowseal:$fs_best"
+				[ "$act_general" = 1 ] && info "Общие TLS: flowseal:$fs_best $(printf '%s' "$fs_best_line" | cut -f4) (композит $comp_ok_general/$total_general)"
+				[ "$act_youtube" = 1 ] && info "YouTube TLS: flowseal:$fs_best $(printf '%s' "$fs_best_line" | cut -f5) (композит $comp_ok_youtube/$total_youtube)"
+				[ "$act_discord" = 1 ] && info "Discord основной: flowseal:$fs_best $(printf '%s' "$fs_best_line" | cut -f6) (композит $comp_ok_discord/$total_discord)"
+				info "Журнал: $log"
+				return 0
+			fi
+			info "Flowseal 2.0: ни один профиль не оказался лучше композита"
+			rm -rf "$fs_work"
 		fi
 	fi
 
@@ -6087,7 +6268,16 @@ main() {
 			local sub="${1:-}"; shift || true
 			case "$sub" in
 				list) [ $# -ge 1 ] || die "укажите движок"; engine_strategy_list "$1" ;;
-				current) [ $# -ge 1 ] || die "укажите движок"; engine_strategy_current "$1" | tr ',' '\n'; echo ;;
+				current)
+					[ $# -ge 1 ] || die "укажите движок"
+					if [ "$1" = zapret2 ]; then
+						local fid
+						fid="$(z2_active_flowseal_id 2>/dev/null || true)"
+						if [ -n "$fid" ]; then printf 'flowseal:%s\n' "$fid"; else engine_strategy_current "$1" | tr ',' '\n'; echo; fi
+					else
+						engine_strategy_current "$1" | tr ',' '\n'; echo
+					fi
+					;;
 				set) [ $# -ge 2 ] || die "использование: drob strategy set <engine> <name>"; engine_strategy_set "$1" "$2" ;;
 				*) die "strategy list|current|set" ;;
 			esac
