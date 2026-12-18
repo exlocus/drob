@@ -15,6 +15,11 @@ Z2_REPO="alex0310/zapret2-openwrt"
 Z2_FALLBACK_TAG="v1.0.9-r1"
 FLOWSEAL_REPO="Flowseal/zapret-discord-youtube"
 
+# Наборы доменов для проверки стратегий (из Zapret Manager, Apache-2.0).
+DROB_TEST_SUITE_URL="https://raw.githubusercontent.com/hyperion-cs/dpi-checkers/refs/heads/main/ru/tcp-16-20/suite.v2.json"
+DROB_TEST_YT_DOMAINS="youtu.be youtube.com i.ytimg.com i9.ytimg.com yt3.ggpht.com yt4.ggpht.com googleapis.com jnn-pa.googleapis.com googleusercontent.com signaler-pa.youtube.com youtubei.googleapis.com manifest.googlevideo.com yt3.googleusercontent.com rr4---sn-q4flrnsl.googlevideo.com rr5---sn-n8v7knez.googlevideo.com rr2---sn-q4fl6ndl.googlevideo.com rr1---sn-q4fl6n6y.googlevideo.com rr1---sn-4axm-n8vs.googlevideo.com rr2---sn-hgn7ynek.googlevideo.com rr14---sn-n8v7kn7r.googlevideo.com rr16---sn-axq7sn76.googlevideo.com rr4---sn-jvhnu5g-c35d.googlevideo.com rr1---sn-8ph2xajvh-5xge.googlevideo.com rr1---sn-xguxaxjvh-gufl.googlevideo.com rr1---sn-gvnuxaxjvh-5gie.googlevideo.com rr1---sn-gvnuxaxjvh-o8ge.googlevideo.com rr5---sn-gvnuxaxjvh-n8vk.googlevideo.com rr10---sn-gvnuxaxjvh-304z.googlevideo.com rr12---sn-gvnuxaxjvh-bvwz.googlevideo.com rr1---sn-ug5onuxaxjvh-p3ul.googlevideo.com rr1---sn-ug5onuxaxjvh-n8v6.googlevideo.com rr1---sn-u5uuxaxjvhg0-ocje.googlevideo.com"
+DROB_TEST_DISCORD_DOMAINS="discord.com discord.gg discord.media discord.co discord.dev discord.new discord.store discordapp.com cdn.discordapp.com media.discordapp.net status.discord.com updates.discord.com"
+
 # ── Цвета ────────────────────────────────────────────────────────────────────
 init_colors() {
 	if [ -t 1 ] && [ "${NO_COLOR:-}" = "" ] && [ "${DROB_COLOR:-1}" != "0" ]; then
@@ -2115,78 +2120,340 @@ engine_strategy_set() {
 }
 
 # ── Тестирование и автоподбор ────────────────────────────────────────────────
-probe_domain() {
-	local d="$1"
+test_group_label() {
+	case "$1" in
+		general) printf 'основные' ;;
+		youtube) printf 'YouTube' ;;
+		discord) printf 'Discord' ;;
+		games) printf 'игры' ;;
+		dns) printf 'DNS' ;;
+		*) printf '%s' "$1" ;;
+	esac
+}
+
+test_urls_path() { printf '%s/test-urls-%s.txt' "$DROB_TMP" "$1"; }
+test_url_count() { [ -f "$1" ] && wc -l < "$1" | tr -d ' ' || echo 0; }
+
+test_write_urls() {
+	local group="$1" out="$2" d dyn="" h
+	: > "$out"
+	if [ -n "${DROB_TEST_DOMAINS:-}" ]; then
+		set -f
+		for d in $DROB_TEST_DOMAINS; do
+			case "$d" in
+				*'|'*) printf '%s\n' "$d" ;;
+				http://*|https://*)
+					h="${d#*://}"; h="${h%%/*}"
+					printf '%s|%s\n' "$h" "$d"
+					;;
+				*) printf '%s|https://%s/\n' "$d" "$d" ;;
+			esac
+		done > "$out"
+		set +f
+		return 0
+	fi
+	case "$group" in
+		general)
+			cat >> "$out" <<'EOF'
+gosuslugi.ru|https://www.gosuslugi.ru
+esia.gosuslugi.ru|https://esia.gosuslugi.ru
+nalog.ru|https://nalog.ru
+lkfl2.nalog.ru|https://lkfl2.nalog.ru
+rutube.ru|https://rutube.ru
+ntc.party|https://ntc.party/
+instagram.com|https://instagram.com
+facebook.com|https://facebook.com
+rutracker.org|https://rutracker.org
+nnmclub.to|https://nnmclub.to
+rutor.info|https://rutor.info
+openwrt.org|https://openwrt.org
+discord.com|https://discord.com
+x.com|https://x.com
+forum.ru-board.com|https://forum.ru-board.com
+play.google.com|https://play.google.com
+downloads.openwrt.org|https://downloads.openwrt.org
+githubusercontent.com|https://raw.githubusercontent.com/StressOzz/Zapret-Manager/refs/heads/main/Zapret-Manager.sh
+EOF
+			if [ "${DROB_TEST_NO_FETCH:-0}" != 1 ]; then
+				mkdir -p "$DROB_TMP"
+				dyn="$DROB_TMP/test-suite.json"
+				rm -f "$dyn"
+				if command -v curl >/dev/null 2>&1; then
+					curl -fsSL --connect-timeout 8 --max-time 15 "$DROB_TEST_SUITE_URL" -o "$dyn" 2>/dev/null || rm -f "$dyn"
+				elif command -v wget >/dev/null 2>&1; then
+					wget -q -T 15 -O "$dyn" "$DROB_TEST_SUITE_URL" 2>/dev/null || rm -f "$dyn"
+				fi
+				if [ -s "$dyn" ]; then
+					sed -n 's/.*"id":[[:space:]]*"\([^"]*\)".*"host":[[:space:]]*"\([^"]*\)".*/\2/p' "$dyn" \
+						| grep -E '^[A-Za-z0-9.-]+$' | awk '{ print $0 "|https://" $0 "/" }' >> "$out"
+				fi
+				rm -f "$dyn"
+			fi
+			awk -F'|' '!seen[$1]++' "$out" > "$out.tmp" && mv -f "$out.tmp" "$out"
+			;;
+		youtube)
+			set -f
+			for d in $DROB_TEST_YT_DOMAINS; do printf '%s|https://%s/\n' "$d" "$d"; done > "$out"
+			set +f
+			;;
+		discord)
+			set -f
+			for d in $DROB_TEST_DISCORD_DOMAINS; do printf '%s|https://%s/\n' "$d" "$d"; done > "$out"
+			set +f
+			;;
+	esac
+}
+
+test_prepare_group() {
+	local group="$1" file cnt
+	case "$group" in games|dns) printf '0'; return 0 ;; esac
+	mkdir -p "$DROB_TMP"
+	file="$(test_urls_path "$group")"
+	test_write_urls "$group" "$file"
+	cnt="$(test_url_count "$file")"
+	printf '%s' "$cnt"
+}
+
+test_print_urls() {
+	local file="$1" cnt labels pref cont pw
+	cnt="$(test_url_count "$file")"
+	labels="$(cut -d'|' -f1 "$file" 2>/dev/null | tr '\n' ' ' | sed 's/[[:space:]]*$//')"
+	pref="    домены ($cnt): "
+	pw="$(vis_width "$pref")"
+	cont="$(printf '%*s' "$pw" '')"
+	wrap_text "$pref" "$cont" "$labels" "$pw"
+}
+
+z2_strategy_block() {
+	awk -v want="$1" '
+		BEGIN { q = sprintf("%c", 39) }
+		/^config strategy / {
+			n = split($0, a, q)
+			insec = (n >= 2 && a[2] == want)
+			if (insec) print
+			next
+		}
+		/^config / { insec = 0; next }
+		insec { print }
+	' /etc/config/zapret2 2>/dev/null
+}
+
+strategy_category() {
+	local e="$1" name="$2" lc block
+	if [ "$e" = zapret ]; then printf 'general'; return 0; fi
+	block="$(z2_strategy_block "$name")"
+	lc="$(printf '%s' "$name" | tr 'A-Z' 'a-z')"
+	case "$lc" in
+		*discord*) printf 'discord'; return 0 ;;
+		*doh*|*dns*) printf 'dns'; return 0 ;;
+		*games*) printf 'games'; return 0 ;;
+	esac
+	case "$block" in
+		*"list hostlist 'list_hosts_discord'"*|*"filter_l7 'discord'"*) printf 'discord'; return 0 ;;
+		*"list hostlist 'list_hosts_youtube'"*|*"list hostlist 'list_hosts_google'"*) printf 'youtube'; return 0 ;;
+		*"filter_l7 'dns'"*) printf 'dns'; return 0 ;;
+	esac
+	printf 'general'
+}
+
+probe_entry() {
+	local entry="$1" out="$2" label url rc why
+	label="${entry%%|*}"
+	url="${entry#*|}"
+	why="fail"
 	if command -v curl >/dev/null 2>&1; then
-		curl -fsSL --connect-timeout 3 --max-time 6 -o /dev/null "https://$d" 2>/dev/null
+		curl -sL --connect-timeout 4 --max-time 6 --speed-time 3 --speed-limit 1 --range 0-65535 \
+			-A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) curl/8.0" -o /dev/null "$url" >/dev/null 2>&1
+		rc=$?
+		case "$rc" in
+			0) printf '[ OK ] %s\n' "$label" > "$out.line"; : > "$out.ok"; return 0 ;;
+			6) why="dns" ;;
+			7) why="ip" ;;
+			28) why="timeout" ;;
+			35|51|58|60) why="tls" ;;
+			*) why="rc$rc" ;;
+		esac
 	else
-		wget -q -T 8 -O /dev/null "https://$d" 2>/dev/null
+		wget -q -T 6 -O /dev/null "$url" >/dev/null 2>&1
+		if [ $? = 0 ]; then
+			printf '[ OK ] %s\n' "$label" > "$out.line"
+			: > "$out.ok"
+			return 0
+		fi
+	fi
+	printf '[FAIL] %s (%s)\n' "$label" "$why" > "$out.line"
+	return 1
+}
+
+probe_urls() {
+	local list="$1" log="$2" pdir="$DROB_TMP/probe.$$" par line idx=0 jobs=0 total=0 ok=0 i
+	par="${DROB_TEST_PARALLEL:-8}"
+	case "$par" in ''|*[!0-9]*) par=8 ;; esac
+	[ "$par" -ge 1 ] 2>/dev/null || par=1
+	[ "$par" -le 32 ] 2>/dev/null || par=32
+	mkdir -p "$DROB_TMP"
+	rm -rf "$pdir"; mkdir -p "$pdir"
+	: > "$log"
+	while IFS= read -r line || [ -n "$line" ]; do
+		[ -n "$line" ] || continue
+		total=$((total + 1))
+		probe_entry "$line" "$pdir/$total" &
+		jobs=$((jobs + 1))
+		if [ "$jobs" -ge "$par" ]; then wait; jobs=0; fi
+	done < "$list"
+	wait
+	i=1
+	while [ "$i" -le "$total" ]; do
+		[ -f "$pdir/$i.ok" ] && ok=$((ok + 1))
+		[ -f "$pdir/$i.line" ] && cat "$pdir/$i.line" >> "$log"
+		i=$((i + 1))
+	done
+	rm -rf "$pdir"
+	printf '%s/%s' "$ok" "$total"
+}
+
+test_print_log() {
+	local file="$1" line
+	while IFS= read -r line; do
+		case "$line" in
+			"[ OK ]"*) printf '    %b%s%b\n' "$GRN" "$line" "$RST" ;;
+			"[FAIL]"*) printf '    %b%s%b\n' "$RED" "$line" "$RST" ;;
+			*) printf '    %s\n' "$line" ;;
+		esac
+	done < "$file"
+}
+
+test_print_score() {
+	local label="$1" sc="$2" okc tot
+	okc="${sc%%/*}"; tot="${sc##*/}"
+	if [ "${tot:-0}" -gt 0 ] 2>/dev/null && [ "$okc" = "$tot" ]; then
+		printf '  %b✓%b %s · %s\n' "$GRN" "$RST" "$label" "$sc"
+	elif [ "${okc:-0}" -gt 0 ] 2>/dev/null; then
+		printf '  %b!%b %s · %s\n' "$YLW" "$RST" "$label" "$sc"
+	else
+		printf '  %b✗%b %s · %s\n' "$RED" "$RST" "$label" "$sc"
 	fi
 }
 
-probe_score() {
-	local d n=0 okc=0 doms="${DROB_TEST_DOMAINS:-youtube.com discord.com cloudflare.com}"
-	for d in $doms; do
-		n=$((n + 1))
-		probe_domain "$d" && okc=$((okc + 1))
-	done
-	printf '%s/%s' "$okc" "$n"
-	return 0
-}
-
-probe_list_json() {
-	# не используется в JSON-API, оставлено для отладки
-	:
-}
-
 cmd_test_engine() {
-	local e="$1"
+	local e="$1" names s cat secs glog urls sc cnt label total_log any=0
 	set_engine "$e"
 	engine_installed || die "$E_LABEL не установлен"
 	if ! engine_running; then
 		warn "$E_LABEL не запущен — тест всё равно проверит доступность сайтов"
 	fi
-	local sc av cont
-	sc="$(probe_score)"
-	av="$(engine_strategy_display "$e")"
-	cont="$(printf '%*s' 15 '')"
-	ok "$E_LABEL · доступность: $sc"
-	wrap_chain "    ${DIM}стратегия:${RST} " "$cont" "$av" 15
+	mkdir -p "$DROB_TMP"
+	total_log="$DROB_TMP/test-$e.log"
+	: > "$total_log"
+	heading "Проверка $E_LABEL"
+	wrap_chain "  стратегия: " "             " "$(engine_strategy_display "$e")" 13
+	names="$(engine_strategy_current "$e" | tr ',' ' ')"
+	for cat in general youtube discord games dns; do
+		secs=""
+		if [ -z "$names" ]; then
+			[ "$cat" = general ] && secs="—"
+		else
+			for s in $names; do
+				[ "$(strategy_category "$e" "$s")" = "$cat" ] && secs="${secs:+$secs, }$s"
+			done
+		fi
+		[ -n "$secs" ] || continue
+		label="$(test_group_label "$cat")"
+		case "$cat" in
+			games|dns)
+				info "Группа «$label» ($secs): HTTP-тест не применяется"
+				printf '=== %s [%s] пропущено: %s ===\n' "$E_LABEL" "$label" "$secs" >> "$total_log"
+				continue
+				;;
+		esac
+		any=1
+		cnt="$(test_prepare_group "$cat")"
+		urls="$(test_urls_path "$cat")"
+		printf '\n  %bГруппа «%s»%b · секции: %s\n' "$BOLD" "$label" "$RST" "$secs"
+		test_print_urls "$urls"
+		glog="$DROB_TMP/test-$e-$cat.log"
+		sc="$(probe_urls "$urls" "$glog")"
+		test_print_log "$glog"
+		test_print_score "Результат $label" "$sc"
+		{
+			printf '=== %s [%s] %s ===\n' "$E_LABEL" "$label" "$sc"
+			cat "$glog"
+			echo
+		} >> "$total_log"
+	done
+	[ "$any" = 1 ] || info "Нет групп, доступных для HTTP-проверки"
+	info "Журнал: $total_log"
 }
 
 autopick_engine() {
-	local e="$1" mode="${2:-}" cands="" c best="" bestsc=0 bestfrac="" sc origs origdir bak log rc=0
+	local e="$1" mode="${2:-}" cands="" c cat label urls glog log bak best="" bestcat="" bestok=0 besttot=0 bestfrac="" sc okc total rc=0
+	local groups="" cnt
 	set_engine "$e"
 	engine_installed || die "$E_LABEL не установлен"
-	[ -t 1 ] || true
 	mkdir -p "$DROB_TMP"
 	log="$DROB_TMP/autopick-$e.log"
 	: > "$log"
 	if [ "$e" = zapret ]; then
 		cands="$(z1_builtin_names)"
-		[ "$mode" = all ] || cands="$(z1_builtin_names)"
 	else
 		if [ "$mode" = all ]; then cands="$(z2_sections)"; else cands="$(z2_sections | grep -E '^v[0-9]+$' || true)"; [ -n "$cands" ] || cands="$(z2_sections)"; fi
 	fi
-	opts="$(engine_strategy_current "$e")"
+	[ -n "$cands" ] || { err "нет стратегий для проверки"; return 1; }
 	bak="$DROB_TMP/autopick-$e.bak"
 	cp -f "$E_UCI_CONFIG" "$bak" 2>/dev/null || true
 	heading "Автоподбор $E_LABEL"
-	info "Кандидатов: $(printf '%s\n' "$cands" | grep -c .) · текущая: ${opts:-—}"
+	kv "Кандидатов" "$(printf '%s\n' "$cands" | grep -c .)"
+	kv_chain "Текущая" "$(engine_strategy_display "$e")"
 	for c in $cands; do
-		info "Проверяем $c…"
-		DROB_QUIET=1 DROB_NO_RESTART=0 engine_strategy_set "$e" "$c" >/dev/null 2>&1 || { err "$c: не применилась"; printf '%s\tошибка\n' "$c" >> "$log"; continue; }
-		sleep 1
-		sc="$(probe_score)"
-		printf '%s\t%s\n' "$c" "$sc" >> "$log"
-		ok "$c · $sc"
-		score_num="${sc%%/*}"
-		if [ "$score_num" -gt "$bestsc" ]; then bestsc="$score_num"; best="$c"; bestfrac="$sc"; fi
+		cat="$(strategy_category "$e" "$c")"
+		case "$cat" in
+			general|youtube|discord)
+				case " $groups " in *" $cat "*) ;; *) groups="${groups:+$groups }$cat" ;; esac
+				;;
+		esac
 	done
-	# восстановим исходную стратегию, если лучшая не найдена
+	info "Готовим домены для тестирования…"
+	for cat in general youtube discord; do
+		case " $groups " in *" $cat "*) ;; *) continue ;; esac
+		cnt="$(test_prepare_group "$cat")"
+		urls="$(test_urls_path "$cat")"
+		printf '  %b%s%b\n' "$BOLD" "$(test_group_label "$cat")" "$RST"
+		test_print_urls "$urls"
+	done
+	for c in $cands; do
+		cat="$(strategy_category "$e" "$c")"
+		label="$(test_group_label "$cat")"
+		case "$cat" in
+			games|dns)
+				info "Пропускаем $c — категория «$label», HTTP-тест не применяется"
+				printf '%s\t%s\tпропущена\n' "$c" "$cat" >> "$log"
+				continue
+				;;
+		esac
+		urls="$(test_urls_path "$cat")"
+		cnt="$(test_url_count "$urls")"
+		[ "$cnt" -gt 0 ] 2>/dev/null || { info "Пропускаем $c — нет доменов для категории $label"; continue; }
+		info "Проверяем $c [$label, доменов: $cnt]…"
+		DROB_QUIET=1 DROB_NO_RESTART=0 engine_strategy_set "$e" "$c" >/dev/null 2>&1 || { err "$c: не применилась"; printf '%s\t%s\tошибка\n' "$c" "$cat" >> "$log"; continue; }
+		sleep 1
+		glog="$DROB_TMP/autopick-$e-detail.$$"
+		sc="$(probe_urls "$urls" "$glog")"
+		{
+			printf '\n=== %s [%s, %s] ===\n' "$c" "$label" "$sc"
+			cat "$glog"
+		} >> "$log"
+		rm -f "$glog"
+		test_print_score "$c [$label]" "$sc"
+		okc="${sc%%/*}"; total="${sc##*/}"
+		if [ "${okc:-0}" -gt 0 ] 2>/dev/null && [ "${total:-0}" -gt 0 ] 2>/dev/null; then
+			if [ -z "$best" ] || [ $((okc * besttot)) -gt $((bestok * total)) ] || { [ $((okc * besttot)) -eq $((bestok * total)) ] && [ "$total" -gt "$besttot" ]; }; then
+				best="$c"; bestcat="$cat"; bestok="$okc"; besttot="$total"; bestfrac="$sc"
+			fi
+		fi
+	done
 	if [ -n "$best" ]; then
 		engine_strategy_set "$e" "$best" >/dev/null 2>&1 || true
-		ok "Лучшая: $best ($bestfrac) — применена"
+		ok "Лучшая: $best ($bestfrac, $(test_group_label "$bestcat")) — применена"
 	else
 		[ -f "$bak" ] && cp -f "$bak" "$E_UCI_CONFIG" 2>/dev/null || true
 		engine_restart >/dev/null 2>&1 || true

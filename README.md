@@ -81,6 +81,26 @@ drob doctor                         диагностика
 
 Общие опции: `--yes`, `--quiet`, `--no-color`, `--no-pause`.
 
+## Проверка стратегий
+
+Домены для тестов взяты из Zapret Manager:
+
+- **основные** — список заблокированных сайтов (18 базовых адресов + динамический
+  список `dpi-checkers`, если он доступен);
+- **YouTube** — 32 домена YouTube/Google Video;
+- **Discord** — 12 доменов Discord.
+
+`drob` определяет назначение стратегии по её UCI-секции (hostlist, filter_l7, имя):
+YouTube-стратегии проверяются на YouTube-доменах, Discord-стратегии — на Discord-доменах,
+остальные — на общих. Игровые и DNS-стратегии пропускаются в HTTP-тесте с пометкой.
+Перед запуском показывается полный список проверяемых доменов, а по каждому домену
+пишется `[ OK ]` / `[FAIL]` в `/tmp/drob/...` (для `autopick` — `/tmp/drob/autopick-<engine>.log`).
+
+Переменные для отладки:
+- `DROB_TEST_DOMAINS="example.com cloudflare.com"` — заменить все наборы доменов своим списком;
+- `DROB_TEST_NO_FETCH=1` — не скачивать динамический список `dpi-checkers`;
+- `DROB_TEST_PARALLEL=8` — число параллельных проверок.
+
 ## Источники пакетов
 
 - **Zapret**: [remittor/zapret-openwrt](https://github.com/remittor/zapret-openwrt) — официальная OpenWrt-сборка Zapret v1 с `luci-app-zapret`.
@@ -92,7 +112,7 @@ Zapret и Zapret2 взаимоисключающие: `drob` не даст ус�
 ## Ограничения
 
 - В QEMU с user-mode NAT невозможно проверить реальное прохождение DPI-обхода; в VM проверяются установка, запуск `nfqws`/`nfqws2`, nftables-правила, применение стратегий, списки, бэкапы и удаление.
-- Для проверки доступности используются домены `youtube.com`, `discord.com`, `cloudflare.com`; список можно переопределить переменной `DROB_TEST_DOMAINS`.
+- HTTP-проверка не выявляет эффект UDP/QUIC- и игровых стратегий; игровые и DNS-стратегии в выводе помечаются как пропущенные.
 - Настройки Zapret/Zapret2 хранятся в штатных UCI-конфигах `/etc/config/zapret` и `/etc/config/zapret2`, поэтому изменения из `drob` и LuCI-страниц совместимы.
 
 ## Лицензия и благодарности
