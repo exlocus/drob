@@ -22,17 +22,33 @@
 
 ## Установка
 
-Скопируйте скрипт на роутер:
+Одной командой прямо на роутере (по SSH):
 
 ```sh
-scp drob root@192.168.1.1:/usr/bin/drob
-ssh root@192.168.1.1 'chmod +x /usr/bin/drob && drob'
+wget -q -O /usr/bin/drob https://raw.githubusercontent.com/exlocus/drob/main/drob && chmod +x /usr/bin/drob && drob
 ```
 
-Или запустите без установки:
+Или одной командой с компьютера по SSH, без `scp`:
+
+```sh
+ssh root@192.168.1.1 'wget -q -O /usr/bin/drob https://raw.githubusercontent.com/exlocus/drob/main/drob && chmod +x /usr/bin/drob && drob'
+```
+
+Запуск без установки (если скрипт уже скачан):
 
 ```sh
 sh drob
+```
+
+## Ветки
+
+- `main` — стабильные версии.
+- `dev` — нестабильные и ещё не выпущенные изменения.
+
+Установка из `dev`:
+
+```sh
+wget -q -O /usr/bin/drob https://raw.githubusercontent.com/exlocus/drob/dev/drob && chmod +x /usr/bin/drob && drob
 ```
 
 ## Команды
