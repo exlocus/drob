@@ -291,6 +291,26 @@ config zapret 'config'
 '
 EOF
 	assert_eq "$(z1_current_parts "$TEST_TMP/zapret.conf")" "v7,Yv05" "z1_current_parts: разбор маркеров"
+	# Реальный UCI-формат zapret-openwrt: значение начинается в строке option.
+	cat > "$TEST_TMP/zapret-inline.conf" <<'EOF'
+config main 'config'
+	option NFQWS_OPT '#v7
+--filter-tcp=443
+--hostlist-exclude=/opt/zapret/ipset/zapret-hosts-user-exclude.txt
+--dpi-desync=fake,multisplit
+--new
+#Yv05
+--filter-tcp=443
+--dpi-desync=multisplit'
+EOF
+	assert_eq "$(z1_current_parts "$TEST_TMP/zapret-inline.conf")" "v7,Yv05" "z1_current_parts: значение в строке option"
+	assert_contains "$(z1_opt_body_from_file "$TEST_TMP/zapret-inline.conf")" "--dpi-desync=fake,multisplit" "z1_opt_body_from_file: inline-формат"
+	# Однострочное значение в кавычках.
+	cat > "$TEST_TMP/zapret-one.conf" <<'EOF'
+config main 'config'
+	option NFQWS_OPT '--comment=Strategy__v4 --filter-tcp=443'
+EOF
+	assert_eq "$(z1_current_parts "$TEST_TMP/zapret-one.conf")" "v4" "z1_current_parts: однострочный старый формат"
 }
 
 test_z1_composer

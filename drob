@@ -2680,7 +2680,26 @@ z1_get_body() {
 z1_opt_body_from_file() {
 	local cfg="${1:-/etc/config/zapret}"
 	[ -f "$cfg" ] || return 0
-	sed -n "/^[[:space:]]*option NFQWS_OPT '[[:space:]]*$/,/^[[:space:]]*'[[:space:]]*$/p" "$cfg" 2>/dev/null | sed '1d;$d'
+	awk '
+	/^[ \t]*option[ \t]+NFQWS_OPT[ \t]+/ {
+		line = $0
+		sub(/^[ \t]*option[ \t]+NFQWS_OPT[ \t]+/, "", line)
+		if (substr(line, 1, 1) != "\047") next
+		line = substr(line, 2)
+		if (match(line, /\047[ \t]*$/)) {
+			print substr(line, 1, RSTART - 1)
+			exit
+		}
+		if (length(line) > 0) print line
+		insec = 1
+		next
+	}
+	insec {
+		if ($0 ~ /^\047[ \t]*$/) exit
+		if (match($0, /\047[ \t]*$/)) { print substr($0, 1, RSTART - 1); exit }
+		print
+	}
+	' "$cfg" 2>/dev/null
 }
 
 z1_current_parts() {
