@@ -2427,9 +2427,9 @@ smart_eval_profile() {
 		} >> "$log"
 		test_print_score "$c [$(profile_label "$prof")]" "$sc"
 		ok="${sc%%/*}"
-		if [ "${ok:-0}" -gt "${bestok:-0}" ]; then
+		if [ -z "$best" ] || [ "${ok:-0}" -gt "${bestok:-0}" ]; then
 			best="$c"
-			bestok="$ok"
+			bestok="${ok:-0}"
 			bestfrac="$sc"
 			cp -f "$glog" "$bestlog" 2>/dev/null || true
 		fi
@@ -2528,7 +2528,7 @@ z2_add_auto_section() {
 		*) return 1 ;;
 	esac
 	uci set "zapret2.$name.script=$script" || return 1
-	uci commit zapret2 2>/dev/null || true
+	uci commit zapret2 2>/dev/null || return 1
 	return 0
 }
 
@@ -2583,7 +2583,7 @@ smart_generate_variants() {
 		printf '%s\n' "$script" > "$outdir/$num.script"
 		count=$((count + 1))
 	done
-	ops="R:4 S:681 R:6 S:620 R:10 S:582 R:12 S:336 R:2 S:284 R:16 S:1 S:2108"
+	ops="R:4 S:681 R:6 S:620 R:10 S:582 R:12 S:336 R:2 S:284 R:16 S:1 S:2108 R:8 S:654"
 	for op in $ops; do
 		[ "$count" -ge "$max" ] && break
 		kind="${op%%:*}"
@@ -2674,32 +2674,38 @@ smart_synthesize_profile() {
 }
 
 z2_apply_desired() {
-	local desired="$1" flat s deleted=0
+	local desired="$1" flat s deleted=0 rc=0
 	flat=" $(printf '%s' "$desired" | tr '\n' ' ') "
 	for s in $(z2_sections | grep '^drob_auto_' 2>/dev/null); do
 		case "$flat" in
 			*" $s "*) ;;
-			*) uci -q delete "zapret2.$s" 2>/dev/null || true; deleted=1 ;;
+			*) uci -q delete "zapret2.$s" 2>/dev/null || rc=1; deleted=1 ;;
 		esac
 	done
-	[ "$deleted" = 1 ] && uci commit zapret2 2>/dev/null || true
+	if [ "$deleted" = 1 ]; then
+		uci commit zapret2 2>/dev/null || rc=1
+	fi
 	for s in $(z2_sections); do
 		case "$flat" in
-			*" $s "*) uci set "zapret2.$s.enabled=1" 2>/dev/null || true ;;
-			*) uci set "zapret2.$s.enabled=0" 2>/dev/null || true ;;
+			*" $s "*) uci set "zapret2.$s.enabled=1" 2>/dev/null || rc=1 ;;
+			*) uci set "zapret2.$s.enabled=0" 2>/dev/null || rc=1 ;;
 		esac
 	done
-	uci commit zapret2 2>/dev/null || true
+	uci commit zapret2 2>/dev/null || rc=1
+	[ "$rc" = 0 ] || return 1
 	uci_sync_engine
-	engine_restart >/dev/null 2>&1 || warn "служба Zapret2 не перезапустилась"
+	engine_restart >/dev/null 2>&1 || return 1
 	return 0
 }
 
 smart_restore_backup() {
 	trap - INT TERM HUP 2>/dev/null || true
 	if [ -n "${SMART_BAK:-}" ] && [ -f "$SMART_BAK" ]; then
-		cp -f "$SMART_BAK" "$DROB_Z2_CONFIG" 2>/dev/null || true
-		rm -f "$SMART_BAK"
+		if cp -f "$SMART_BAK" "$DROB_Z2_CONFIG" 2>/dev/null; then
+			rm -f "$SMART_BAK"
+		else
+			warn "не удалось восстановить бэкап $SMART_BAK"
+		fi
 	fi
 	rm -f /tmp/.uci/zapret2 2>/dev/null || true
 	SMART_BAK=""
@@ -2730,13 +2736,28 @@ z2_smart_autopick() {
 	local topok_general=0 topok_youtube=0 topok_discord=0
 	local topfrac_general="" topfrac_youtube="" topfrac_discord=""
 	local grp prof urls cur_ok ctrl_ok cur_frac ctrl_frac res e1 e2 e3 e4 e5 bname evaluated_any=0 desired s p
+	local sections_list testable_count=0
 	[ "$mode" = all ] && with_synth=1
 	set_engine zapret2
 	engine_installed || die "Zapret2 не установлен"
+	[ -f "$DROB_Z2_CONFIG" ] || die "не найден $DROB_Z2_CONFIG"
+	sections_list="$(z2_sections)"
+	if [ -z "$sections_list" ]; then
+		err "в $DROB_Z2_CONFIG нет strategy-секций"
+		return 1
+	fi
+	for s in $sections_list; do
+		case "$(strategy_profile zapret2 "$s")" in
+			general_tls|youtube_tls|discord_main) testable_count=$((testable_count + 1)) ;;
+		esac
+	done
+	if [ "$testable_count" = 0 ]; then
+		err "нет стратегий для тестируемых профилей (общие TLS, YouTube TLS, Discord основной)"
+		return 1
+	fi
 	mkdir -p "$DROB_TMP"
 	log="$DROB_TMP/autopick-zapret2.log"
 	: > "$log"
-	[ -f "$DROB_Z2_CONFIG" ] || die "не найден $DROB_Z2_CONFIG"
 	bak="$DROB_TMP/smart-zapret2.bak"
 	cp -f "$DROB_Z2_CONFIG" "$bak" || die "не удалось сохранить бэкап конфигурации"
 	SMART_BAK="$bak"
@@ -2945,10 +2966,11 @@ z2_smart_autopick() {
 
 	desired="$(z2_desired_sections "$orig_enabled" "$dec_general" "$dec_youtube" "$dec_discord")"
 	info "Применяем композит…"
-	z2_apply_desired "$desired" || {
+	if ! z2_apply_desired "$desired"; then
+		err "не удалось применить композит — восстанавливаем прежнюю конфигурацию"
 		smart_restore_backup
 		return 1
-	}
+	fi
 	SMART_BAK=""
 	rm -f "$bak"
 	trap - INT TERM HUP 2>/dev/null || true

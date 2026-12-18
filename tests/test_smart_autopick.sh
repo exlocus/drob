@@ -261,6 +261,45 @@ test_synthesis() {
 
 test_synthesis
 
+test_regressions() {
+	local out n rc
+	# Finding 4: полный набор документированных значений мутаций.
+	rm -rf "$TEST_TMP/var_v3" "$TEST_TMP/var_v1"
+	smart_generate_variants general_tls v3 "" "$TEST_TMP/var_v3" 50 >/dev/null
+	out="$(grep -Rh 'repeats=' "$TEST_TMP/var_v3"/*.script 2>/dev/null)"
+	assert_line_has "$out" "repeats=8" "mutations: для v3 пробуется repeats=8"
+	smart_generate_variants general_tls v1 "" "$TEST_TMP/var_v1" 50 >/dev/null
+	out="$(cat "$TEST_TMP/var_v1"/*.script 2>/dev/null)"
+	assert_line_has "$out" "seqovl=654" "mutations: для v1 пробуется seqovl=654"
+
+	# Finding 1: ошибка uci/engine_restart должна возвращать nonzero.
+	z2_sections() { printf 'v7\n'; }
+	uci_sync_engine() { :; }
+	engine_restart() { return 0; }
+	uci() { return 0; }
+	z2_apply_desired "v7" >/dev/null 2>&1; rc=$?
+	assert_eq "$rc" "0" "apply_desired: успешный путь rc=0"
+	uci() { return 1; }
+	z2_apply_desired "v7" >/dev/null 2>&1; rc=$?
+	assert_eq "$([ "$rc" -ne 0 ] && echo fail || echo ok)" "fail" "apply_desired: ошибка uci → nonzero"
+	uci() { return 0; }
+	engine_restart() { return 1; }
+	z2_apply_desired "v7" >/dev/null 2>&1; rc=$?
+	assert_eq "$([ "$rc" -ne 0 ] && echo fail || echo ok)" "fail" "apply_desired: ошибка restart → nonzero"
+	engine_restart() { return 0; }
+
+	# Finding 6: даже при 0/12 у готовых кандидатов шаблон сохраняется для синтеза.
+	printf 'a|https://a/\n' > "$TEST_TMP/zero_urls.txt"
+	z2_sections() { printf 'v1\nv2\n'; }
+	engine_strategy_set() { return 0; }
+	probe_urls() { printf '[FAIL] a (timeout)\n' > "$2"; printf '0/1'; }
+	: > "$TEST_TMP/zero.res"
+	smart_eval_profile general_tls "$TEST_TMP/zero_urls.txt" 0 0 "$TEST_TMP/zero.log" "$TEST_TMP/zero.res" >/dev/null 2>&1
+	assert_eq "$(cat "$TEST_TMP/zero.res")" "v1 0 1 0/1 0" "eval_profile: при нулевых результатах сохраняет шаблон v1"
+}
+
+test_regressions
+
 test_smart_autopick_flow() {
 	local out logf
 	rm -f "$TEST_TMP/desired" "$TEST_TMP/state" "$TEST_TMP/mode"
@@ -353,6 +392,38 @@ test_smart_autopick_flow() {
 	assert_line_has "$out" "drob_auto_general_tls_1" "smart flow all: выбранная своя стратегия в композите"
 	assert_line_has "$(cat "$TEST_TMP/synth_args" 2>/dev/null)" "general_tls" "smart flow all: синтез вызван для general_tls"
 	assert_line_has "$(cat "$TEST_TMP/synth_args" 2>/dev/null)" "youtube_tls" "smart flow all: синтез вызван для youtube_tls"
+
+	# Finding 1: ошибка применения приводит к restore и возврату ошибки.
+	rm -f "$TEST_TMP/desired" "$TEST_TMP/restore_called" "$TEST_TMP/mode"
+	printf current > "$TEST_TMP/state"
+	z2_apply_desired() { return 1; }
+	smart_restore_backup() { echo yes > "$TEST_TMP/restore_called"; return 0; }
+	z2_smart_autopick "" >/dev/null 2>&1; rc=$?
+	assert_eq "$([ "$rc" -ne 0 ] && echo fail || echo ok)" "fail" "smart flow: ошибка apply → nonzero"
+	assert_eq "$(cat "$TEST_TMP/restore_called" 2>/dev/null)" "yes" "smart flow: при ошибке apply вызывается restore"
+
+	# Finding 2: пустой конфиг / нет тестируемых стратегий — ошибка до сети и изменений.
+	rm -f "$TEST_TMP/desired" "$TEST_TMP/stopped_marker"
+	z2_sections() { :; }
+	engine_stop() { echo stopped > "$TEST_TMP/stopped_marker"; return 0; }
+	z2_smart_autopick "" >/dev/null 2>&1; rc=$?
+	assert_eq "$([ "$rc" -ne 0 ] && echo fail || echo ok)" "fail" "smart flow: пустой конфиг → ошибка"
+	assert_eq "$([ -f "$TEST_TMP/stopped_marker" ] && echo yes || echo no)" "no" "smart flow: при пустом конфиге сервис не останавливается"
+	z2_sections() { printf 'games_tcp\n'; }
+	z2_smart_autopick "" >/dev/null 2>&1; rc=$?
+	assert_eq "$([ "$rc" -ne 0 ] && echo fail || echo ok)" "fail" "smart flow: нет тестируемых профилей → ошибка"
+
+	# Восстанавливаем заглушки для сценария allopen.
+	z2_sections() {
+		printf '%s\n' V_circular v1 v2 Yt Yv05 Yv06 Discord_fixed Discord_MAIN_v1 discord_media_fixed discord_udp Youtube_UDP games_tcp games_udp
+	}
+	engine_stop() { printf 'stopped' > "$TEST_TMP/state"; return 0; }
+	z2_apply_desired() { printf '%s\n' "$1" > "$TEST_TMP/desired"; printf 'applied' > "$TEST_TMP/state"; return 0; }
+	smart_restore_backup() {
+		trap - INT TERM HUP 2>/dev/null || true
+		uci_sync_engine 2>/dev/null || true
+		return 0
+	}
 
 	# Если всё открывается без Zapret2 — конфиг не применяем.
 	rm -f "$TEST_TMP/desired"
