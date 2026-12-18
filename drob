@@ -771,7 +771,7 @@ maybe_refresh_data() {
 	[ $((now - checked)) -lt "$ttl" ] 2>/dev/null && return 0
 	refresh_strategies >/dev/null 2>&1 || true
 	refresh_tests >/dev/null 2>&1 || true
-	if [ -f "$DROB_DATA_DIR/rkn.txt" ] || [ -f "$DROB_DATA_DIR/rkn-enabled" ]; then
+	if [ -f "$DROB_DATA_DIR/rkn.txt" ] || [ -f "$DROB_DATA_DIR/rkn-enabled" ] || [ -f "$DROB_DATA_DIR/rkn-z1" ] || [ -f "$DROB_DATA_DIR/rkn-z2" ]; then
 		refresh_rkn >/dev/null 2>&1 || true
 	fi
 	drob_setting_set data_checked "$(date +%s)" 2>/dev/null || true
