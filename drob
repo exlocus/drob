@@ -806,6 +806,18 @@ drob_self_path() {
 	readlink -f "$p" 2>/dev/null || printf '%s' "$p"
 }
 
+file_sum() {
+	local f="$1"
+	[ -f "$f" ] || return 1
+	if command -v sha256sum >/dev/null 2>&1; then
+		sha256sum "$f" 2>/dev/null | awk '{print $1}'
+	elif command -v md5sum >/dev/null 2>&1; then
+		md5sum "$f" 2>/dev/null | awk '{print $1}'
+	else
+		wc -c < "$f" 2>/dev/null | tr -d ' '
+	fi
+}
+
 self_branch() {
 	local b
 	b="$(drob_setting_get branch main)"
@@ -822,9 +834,13 @@ self_resolve_target() {
 		if http_get "https://api.github.com/repos/$DROB_REPO/commits/dev" "$out" 15; then
 			id="$(grep -o '"sha"[[:space:]]*:[[:space:]]*"[0-9a-f]\{40,64\}"' "$out" 2>/dev/null | head -n 1 | sed 's/.*"\([0-9a-f]\{40,64\}\)"$/\1/')"
 		fi
-		[ -n "${id:-}" ] || id="dev"
-		SELF_ID="$id"
-		SELF_URL="https://raw.githubusercontent.com/$DROB_REPO/dev/drob"
+		if [ -n "${id:-}" ]; then
+			SELF_ID="$id"
+			SELF_URL="https://raw.githubusercontent.com/$DROB_REPO/$id/drob"
+		else
+			SELF_ID="dev"
+			SELF_URL="https://raw.githubusercontent.com/$DROB_REPO/dev/drob"
+		fi
 	else
 		tag=""
 		if http_get "https://api.github.com/repos/$DROB_REPO/releases/latest" "$out" 15; then
@@ -842,7 +858,7 @@ self_resolve_target() {
 }
 
 self_update_apply() {
-	local force="${1:-0}" branch selfp id url cur_id cur_branch tmp oldver newver newtmp
+	local force="${1:-0}" branch selfp id url cur_id cur_branch tmp oldver newver newtmp cur_sum local_sum new_sum
 	branch="$(self_branch)"
 	selfp="${DROB_SELF_PATH:-$(drob_self_path)}"
 	[ -n "$selfp" ] || { err "не удалось определить путь drob"; return 1; }
@@ -853,7 +869,9 @@ self_update_apply() {
 	[ -n "$id" ] && [ -n "$url" ] || { err "не удалось определить источник обновления"; return 1; }
 	cur_id="$(drob_setting_get self_id '')"
 	cur_branch="$(drob_setting_get self_branch '')"
-	if [ "$cur_id" = "$id" ] && [ "$cur_branch" = "$branch" ]; then
+	cur_sum="$(drob_setting_get self_sum '')"
+	local_sum="$(file_sum "$selfp" 2>/dev/null || true)"
+	if [ "$cur_id" = "$id" ] && [ "$cur_branch" = "$branch" ] && [ -n "$cur_sum" ] && [ -n "$local_sum" ] && [ "$cur_sum" = "$local_sum" ]; then
 		drob_setting_set self_checked "$(date +%s)" 2>/dev/null || true
 		if [ "${DROB_QUIET:-0}" != 1 ]; then info "drob уже последней версии ($branch: $id)"; fi
 		return 0
@@ -874,10 +892,12 @@ self_update_apply() {
 	fi
 	oldver=""
 	[ -f "$selfp" ] && oldver="$(sed -n 's/^DROB_VERSION="\([^"]*\)".*/\1/p' "$selfp" | head -n 1)"
+	new_sum="$(file_sum "$tmp" 2>/dev/null || true)"
 	if [ -f "$selfp" ] && cmp -s "$tmp" "$selfp"; then
 		rm -f "$tmp"
 		drob_setting_set self_id "$id" 2>/dev/null || true
 		drob_setting_set self_branch "$branch" 2>/dev/null || true
+		[ -n "$new_sum" ] && drob_setting_set self_sum "$new_sum" 2>/dev/null || true
 		drob_setting_set self_checked "$(date +%s)" 2>/dev/null || true
 		if [ "${DROB_QUIET:-0}" != 1 ]; then info "drob уже последней версии ($branch: $id)"; fi
 		return 0
@@ -894,6 +914,7 @@ self_update_apply() {
 	rm -f "$tmp"
 	drob_setting_set self_id "$id" 2>/dev/null || true
 	drob_setting_set self_branch "$branch" 2>/dev/null || true
+	[ -n "$new_sum" ] && drob_setting_set self_sum "$new_sum" 2>/dev/null || true
 	drob_setting_set self_checked "$(date +%s)" 2>/dev/null || true
 	if [ "${DROB_QUIET:-0}" != 1 ]; then
 		ok "drob обновлён: ${oldver:-?} → ${newver:-?} ($branch: $id)"
