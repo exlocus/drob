@@ -33,6 +33,16 @@ init_colors() {
 }
 
 # ── Вывод ────────────────────────────────────────────────────────────────────
+screen_clear() {
+	[ -t 1 ] || return 0
+	[ "${DROB_NO_CLEAR:-0}" = 1 ] && return 0
+	if command -v clear >/dev/null 2>&1 && clear 2>/dev/null; then
+		printf '\033[3J'
+	else
+		printf '\033[H\033[2J\033[3J'
+	fi
+}
+
 # Видимая ширина строки в колонках (UTF-8: байты минус байты-продолжения).
 vis_width() {
 	local b c
@@ -3298,6 +3308,7 @@ lists_menu() {
 	local e="$1" c
 	set_engine "$e"
 	while :; do
+		screen_clear
 		printf '\n%bСписки и исключения %s%b\n' "$BOLD" "$E_LABEL" "$RST"
 		show_lists "$e" | sed 's/^/  /'
 		cat <<'EOF'
@@ -3323,7 +3334,7 @@ EOF
 				printf '  Какой список очистить (user/exclude/ip): '; read -r k
 				lists_clear "$e" "$k" || true
 				;;
-			b|B|'') return 0 ;;
+			b|B|и|И|'') return 0 ;;
 		esac
 		pause
 	done
@@ -3409,6 +3420,7 @@ settings_menu() {
 	local e="$1" c v
 	set_engine "$e"
 	while :; do
+		screen_clear
 		settings_show "$e"
 		cat <<'EOF'
 
@@ -3422,7 +3434,7 @@ EOF
 			1) printf '  TCP: '; read -r v; local t="$v"; printf '  UDP: '; read -r v; settings_ports "$e" "$t" "$v" || true ;;
 			2) printf '  IPv6 (on/off): '; read -r v; settings_ipv6 "$e" "$v" || true ;;
 			3) if command -v vi >/dev/null 2>&1; then vi "$E_UCI_CONFIG"; uci_sync_engine; confirm "Перезапустить $E_LABEL?" && engine_restart; fi ;;
-			b|B|'') return 0 ;;
+			b|B|и|И|'') return 0 ;;
 		esac
 		pause
 	done
@@ -3543,6 +3555,7 @@ menu_strategy() {
 	set_engine "$e"
 	engine_installed || { err "$E_LABEL не установлен"; return 1; }
 	while :; do
+		screen_clear
 		set_engine "$e"
 		printf '\n%bСтратегии %s%b\n' "$BOLD" "$E_LABEL" "$RST"
 		kv_chain "Текущая" "$(engine_strategy_display "$e")"
@@ -3555,7 +3568,7 @@ menu_strategy() {
 		printf '\n  Введите номер или имя стратегии (b — назад): '
 		read -r c
 		case "$c" in
-			b|B|'') return 0 ;;
+			b|B|и|И|'') return 0 ;;
 			*[!0-9]*) engine_strategy_set "$e" "$c" || true ;;
 			*)
 				n="$(printf '%s\n' "$names" | sed -n "${c}p")"
@@ -3572,6 +3585,7 @@ menu_test() {
 	set_engine "$e"
 	engine_installed || { err "$E_LABEL не установлен"; return 1; }
 	while :; do
+		screen_clear
 		printf '\n%bПроверка и подбор: %s%b\n' "$BOLD" "$E_LABEL" "$RST"
 		if [ "$e" = zapret2 ]; then
 			cat <<'EOF'
@@ -3593,7 +3607,7 @@ EOF
 			1) cmd_test_engine "$e"; pause ;;
 			2) autopick_engine "$e" || true; pause ;;
 			3) autopick_engine "$e" all || true; pause ;;
-			b|B|'') return 0 ;;
+			b|B|и|И|'') return 0 ;;
 		esac
 	done
 }
@@ -3601,6 +3615,7 @@ EOF
 menu_backups() {
 	local e="$1" c f
 	while :; do
+		screen_clear
 		printf '\n%bРезервные копии %s%b\n' "$BOLD" "$e" "$RST"
 		list_backups "$e" | sed 's/^/  /'
 		cat <<'EOF'
@@ -3612,7 +3627,7 @@ EOF
 		case "$c" in
 			1) backup_engine "$e" || true; pause ;;
 			2) f="$(list_backups "$e" | tail -n 1)"; [ -n "$f" ] || { err "копий нет"; pause; continue; }; restore_engine "$e" "$f" || true; pause ;;
-			b|B|'') return 0 ;;
+			b|B|и|И|'') return 0 ;;
 		esac
 	done
 }
@@ -3621,6 +3636,7 @@ menu_engine() {
 	local e="$1" c
 	set_engine "$e"
 	while :; do
+		screen_clear
 		set_engine "$e"
 		printf '\n%b══ %s ══%b\n' "$BOLD" "$E_LABEL" "$RST"
 		if engine_installed; then
@@ -3650,11 +3666,14 @@ EOF
 			1)
 				if engine_installed; then
 					printf '  u — обновить, r — удалить, b — назад: '; read -r c
-					case "$c" in u|U|о|О) update_engine "$e" || true ;; r|R|к|К) remove_engine "$e" || true ;; esac
+					case "$c" in
+						u|U|о|О) update_engine "$e" || true; pause ;;
+						r|R|к|К) remove_engine "$e" || true; pause ;;
+					esac
 				else
 					install_engine "$e" || true
+					pause
 				fi
-				pause
 				;;
 			2)
 				printf '  s — старт, t — стоп, r — перезапуск: '; read -r c
@@ -3676,7 +3695,7 @@ EOF
 			8) settings_menu "$e" ;;
 			9) menu_backups "$e" ;;
 			d|D|в|В) engine_diag "$e"; pause ;;
-			b|B|'') return 0 ;;
+			b|B|и|И|'') return 0 ;;
 		esac
 	done
 }
@@ -3684,7 +3703,7 @@ EOF
 menu_main() {
 	local c
 	while :; do
-		[ -t 1 ] && printf '\033[H\033[2J'
+		screen_clear
 		cmd_status
 		cat <<'EOF'
 
