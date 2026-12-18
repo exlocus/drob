@@ -123,6 +123,22 @@ test_settings_and_self_update() {
 	assert_contains "$(cat "$selfp")" 'DROB_VERSION="1.2.3"' "self-update main: взят релиз v1.2.3"
 	assert_eq "$(drob_setting_get self_id "")" "v1.2.3" "self-update main: сохранён тег релиза"
 
+	# main без GitHub Release: тег из /tags и raw по commit sha.
+	http_get() {
+		case "$1" in
+			*api.github.com/repos/*/releases/latest*) return 22 ;;
+			*api.github.com/repos/*/tags)
+				printf '[\n  {\n    "name": "v1.3.0",\n    "commit": {\n      "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"\n    }\n  }\n]\n' > "$2"; return 0 ;;
+			*raw.githubusercontent.com/*/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/drob)
+				printf '#!/bin/sh\nDROB_VERSION="1.3.0"\necho tag\n' > "$2"; return 0 ;;
+			*) return 1 ;;
+		esac
+	}
+	self_update_apply 1 >/dev/null 2>&1; rc=$?
+	assert_eq "$rc" "0" "self-update main tags fallback: успешное обновление"
+	assert_contains "$(cat "$selfp")" 'DROB_VERSION="1.3.0"' "self-update main tags fallback: raw по sha тега"
+	assert_eq "$(drob_setting_get self_id "")" "v1.3.0" "self-update main tags fallback: сохранён тег"
+
 	# Битый/HTML файл не должен заменить рабочий скрипт.
 	before="$(cat "$selfp")"
 	http_get() {
@@ -143,6 +159,18 @@ test_settings_and_self_update() {
 }
 
 test_settings_and_self_update
+
+test_show_drob_settings() {
+	local out
+	drob_setting_set self_checked 1797628102
+	drob_setting_set data_checked 1797628103
+	out="$(show_drob_settings 2>&1)"
+	assert_contains "$out" "Последняя проверка" "show_drob_settings: последняя проверка"
+	assert_not_contains "$out" "1797628102" "show_drob_settings: дата без дубля epoch"
+	assert_contains "$out" "Данные обновлены" "show_drob_settings: дата обновления данных"
+}
+
+test_show_drob_settings
 
 test_data_parsers() {
 	local out body dir="$TEST_TMP/fs" up="$TEST_TMP/up.conf" loc="$TEST_TMP/loc.conf" merged="$TEST_TMP/merged.conf"

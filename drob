@@ -843,16 +843,30 @@ self_resolve_target() {
 		fi
 	else
 		tag=""
+		local sha=""
 		if http_get "https://api.github.com/repos/$DROB_REPO/releases/latest" "$out" 15; then
 			tag="$(grep -o '"tag_name"[[:space:]]*:[[:space:]]*"[^"]*"' "$out" 2>/dev/null | head -n 1 | sed 's/.*"\([^"]*\)"$/\1/')"
 		fi
-		if [ -z "${tag:-}" ]; then
-			http_get "https://api.github.com/repos/$DROB_REPO/tags" "$out" 15 || true
-			tag="$(grep -o '"name"[[:space:]]*:[[:space:]]*"[^"]*"' "$out" 2>/dev/null | head -n 1 | sed 's/.*"\([^"]*\)"$/\1/')"
+		if [ -n "${tag:-}" ]; then
+			SELF_ID="$tag"
+			SELF_URL="https://raw.githubusercontent.com/$DROB_REPO/$tag/drob"
+		else
+			if http_get "https://api.github.com/repos/$DROB_REPO/tags" "$out" 15; then
+				tag="$(grep -o '"name"[[:space:]]*:[[:space:]]*"[^"]*"' "$out" 2>/dev/null | head -n 1 | sed 's/.*"\([^"]*\)"$/\1/')"
+				sha="$(grep -o '"sha"[[:space:]]*:[[:space:]]*"[0-9a-f]\{40,64\}"' "$out" 2>/dev/null | head -n 1 | sed 's/.*"\([0-9a-f]\{40,64\}\)"$/\1/')"
+			fi
+			if [ -n "${tag:-}" ]; then
+				SELF_ID="$tag"
+				if [ -n "${sha:-}" ]; then
+					SELF_URL="https://raw.githubusercontent.com/$DROB_REPO/$sha/drob"
+				else
+					SELF_URL="https://raw.githubusercontent.com/$DROB_REPO/$tag/drob"
+				fi
+			else
+				SELF_ID="main"
+				SELF_URL="https://raw.githubusercontent.com/$DROB_REPO/main/drob"
+			fi
 		fi
-		[ -n "${tag:-}" ] || tag="main"
-		SELF_ID="$tag"
-		SELF_URL="https://raw.githubusercontent.com/$DROB_REPO/$tag/drob"
 	fi
 	rm -f "$out"
 }
@@ -4601,7 +4615,7 @@ settings_ipv6() {
 }
 
 show_drob_settings() {
-	local au ad chk dt
+	local au ad chk dt chk_s dt_s
 	au="$(drob_setting_get auto_update 1)"; ad="$(drob_setting_get auto_data 1)"
 	chk="$(drob_setting_get self_checked 0)"
 	dt="$(drob_setting_get data_checked 0)"
@@ -4611,8 +4625,17 @@ show_drob_settings() {
 	kv "Автообновление drob" "$( [ "$au" = 1 ] && echo вкл || echo выкл )"
 	kv "Автообновление данных" "$( [ "$ad" = 1 ] && echo вкл || echo выкл )"
 	kv "Данные" "$DROB_DATA_DIR"
-	kv "Последняя проверка" "$( [ "${chk:-0}" -gt 0 ] 2>/dev/null && date -d "@$chk" 2>/dev/null || [ "${chk:-0}" -gt 0 ] 2>/dev/null && echo "$chk" || echo — )"
-	[ -n "$dt" ] && [ "$dt" -gt 0 ] 2>/dev/null && kv "Данные обновлены" "$(date -d "@$dt" 2>/dev/null || echo "$dt")"
+	chk_s="—"
+	if [ "${chk:-0}" -gt 0 ] 2>/dev/null; then
+		chk_s="$(date -d "@$chk" 2>/dev/null)" || chk_s="$chk"
+		[ -n "$chk_s" ] || chk_s="$chk"
+	fi
+	kv "Последняя проверка" "$chk_s"
+	if [ "${dt:-0}" -gt 0 ] 2>/dev/null; then
+		dt_s="$(date -d "@$dt" 2>/dev/null)" || dt_s="$dt"
+		[ -n "$dt_s" ] || dt_s="$dt"
+		kv "Данные обновлены" "$dt_s"
+	fi
 }
 
 auto_maintenance() {
