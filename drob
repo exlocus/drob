@@ -27,6 +27,120 @@ init_colors() {
 }
 
 # ── Вывод ────────────────────────────────────────────────────────────────────
+# Видимая ширина строки в колонках (UTF-8: байты минус байты-продолжения).
+vis_width() {
+	local b c
+	b="$(printf '%s' "$1" | wc -c)"
+	c="$(printf '%s' "$1" | LC_ALL=C tr -cd '\200-\277' | wc -c)"
+	printf '%s' "$((b - c))"
+}
+
+# Ширина терминала: DROB_WIDTH / COLUMNS / stty, иначе 80; не больше 120.
+term_width() {
+	local w="${DROB_WIDTH:-}"
+	if [ -z "$w" ] && [ -n "${COLUMNS:-}" ]; then w="$COLUMNS"; fi
+	if [ -z "$w" ] && [ -t 1 ] && command -v stty >/dev/null 2>&1; then
+		w="$( { stty size </dev/tty; } 2>/dev/null | awk '{print $2}' )"
+	fi
+	case "$w" in ''|*[!0-9]*) w=80 ;; esac
+	[ "$w" -ge 24 ] 2>/dev/null || w=80
+	[ "$w" -le 120 ] 2>/dev/null || w=120
+	printf '%s' "$w"
+}
+
+# Перенос текста по словам с выравниванием продолжения.
+# $1 — префикс первой строки, $2 — префикс продолжения,
+# $3 — текст, $4 — видимая ширина префикса (если известна).
+wrap_text() {
+	local fp="$1" np="$2" text="$3" fpw="${4:-}" width limit line used word wlen has=0 oldifs
+	[ -n "$fpw" ] || fpw="$(vis_width "$fp")"
+	width="$(term_width)"
+	limit=$((width - 1))
+	[ -n "$text" ] || text="—"
+	if [ $((fpw + $(vis_width "$text"))) -le "$limit" ]; then
+		printf '%s%s\n' "$fp" "$text"
+		return 0
+	fi
+	line="$fp"
+	used="$fpw"
+	oldifs="$IFS"
+	IFS=' '
+	set -f
+	# shellcheck disable=SC2086
+	set -- $text
+	IFS="$oldifs"
+	set +f
+	if [ $# -eq 0 ]; then
+		printf '%s—\n' "$line"
+		return 0
+	fi
+	for word in "$@"; do
+		wlen="$(vis_width "$word")"
+		if [ "$has" = 1 ] && [ $((used + 1 + wlen)) -gt "$limit" ]; then
+			printf '%s\n' "$line"
+			line="$np"
+			used="$(vis_width "$np")"
+			has=0
+		fi
+		if [ "$has" = 1 ]; then
+			line="$line $word"
+			used=$((used + 1 + wlen))
+		else
+			line="$line$word"
+			used=$((used + wlen))
+			has=1
+		fi
+	done
+	printf '%s\n' "$line"
+}
+
+# Перенос цепочки стратегий через '+' по границе элементов.
+# $1 — префикс первой строки, $2 — префикс продолжения,
+# $3 — цепочка, $4 — видимая ширина префикса (если известна).
+wrap_chain() {
+	local fp="$1" np="$2" chain="$3" fpw="${4:-}" width limit line used tok tlen has=0 oldifs
+	[ -n "$fpw" ] || fpw="$(vis_width "$fp")"
+	width="$(term_width)"
+	limit=$((width - 1))
+	[ -n "$chain" ] || chain="—"
+	if [ $((fpw + $(vis_width "$chain"))) -le "$limit" ]; then
+		printf '%s%s\n' "$fp" "$chain"
+		return 0
+	fi
+	line="$fp"
+	used="$fpw"
+	oldifs="$IFS"
+	IFS='+'
+	set -f
+	# shellcheck disable=SC2086
+	set -- $chain
+	IFS="$oldifs"
+	set +f
+	for tok in "$@"; do
+		[ -n "$tok" ] || continue
+		if [ "$tok" = "—" ]; then tlen=1; else tlen=${#tok}; fi
+		if [ "$has" = 1 ] && [ $((used + 1 + tlen)) -gt "$limit" ]; then
+			printf '%s+\n' "$line"
+			line="$np"
+			used="$(vis_width "$np")"
+			has=0
+		fi
+		if [ "$has" = 1 ]; then
+			line="$line+$tok"
+			used=$((used + 1 + tlen))
+		else
+			line="$line$tok"
+			used=$((used + tlen))
+			has=1
+		fi
+	done
+	if [ "$has" = 1 ]; then
+		printf '%s\n' "$line"
+	else
+		printf '%s—\n' "$line"
+	fi
+}
+
 say() { printf '%s\n' "$*"; }
 info() { printf '  %b·%b %s\n' "$DIM" "$RST" "$*"; }
 ok() { printf '  %b✓%b %s\n' "$GRN" "$RST" "$*"; }
@@ -42,8 +156,34 @@ confirm() {
 	read -r a
 	case "$a" in y|Y|yes|YES|д|Д|да|ДА) return 0 ;; *) return 1 ;; esac
 }
-heading() { printf '\n%b%s%b\n' "$BOLD" "$1" "$RST"; printf '%b%s%b\n' "$DIM" "$(printf '%*s' "${#1}" '' | tr ' ' '-')" "$RST"; }
-kv() { printf '  %b%-16s%b %s\n' "$DIM" "$1" "$RST" "$2"; }
+heading() {
+	local w
+	w="$(vis_width "$1")"
+	printf '\n%b%s%b\n' "$BOLD" "$1" "$RST"
+	printf '%b%s%b\n' "$DIM" "$(printf '%*s' "$w" '' | tr ' ' '-')" "$RST"
+}
+kv() {
+	local label="$1" value="$2" lw pad sp prefix indent vstart
+	lw="$(vis_width "$label")"
+	pad=$((17 - lw))
+	[ "$pad" -ge 1 ] || pad=1
+	sp="$(printf '%*s' "$pad" '')"
+	vstart=$((2 + lw + pad))
+	prefix="  ${DIM}${label}${RST}${sp}"
+	indent="$(printf '%*s' "$vstart" '')"
+	wrap_text "$prefix" "$indent" "$value" "$vstart"
+}
+kv_chain() {
+	local label="$1" chain="$2" lw pad sp prefix indent vstart
+	lw="$(vis_width "$label")"
+	pad=$((17 - lw))
+	[ "$pad" -ge 1 ] || pad=1
+	sp="$(printf '%*s' "$pad" '')"
+	vstart=$((2 + lw + pad))
+	prefix="  ${DIM}${label}${RST}${sp}"
+	indent="$(printf '%*s' "$vstart" '')"
+	wrap_chain "$prefix" "$indent" "$chain" "$vstart"
+}
 
 usage() {
 	cat <<EOF
@@ -1961,6 +2101,13 @@ engine_strategy_current() {
 	if [ "$1" = zapret ]; then z1_current_strategy; else z2_current_strategy; fi
 }
 
+engine_strategy_display() {
+	local s
+	s="$(engine_strategy_current "$1" | tr ',' '+')"
+	[ -n "$s" ] || s="—"
+	printf '%s' "$s"
+}
+
 engine_strategy_set() {
 	local e="$1" n="$2"
 	set_engine "$e"
@@ -1999,8 +2146,12 @@ cmd_test_engine() {
 	if ! engine_running; then
 		warn "$E_LABEL не запущен — тест всё равно проверит доступность сайтов"
 	fi
-	local sc; sc="$(probe_score)"
-	ok "$E_LABEL · стратегия: $(engine_strategy_current "$e" | tr ',' '+' | sed 's/^$/—/') · доступность: $sc"
+	local sc av cont
+	sc="$(probe_score)"
+	av="$(engine_strategy_display "$e")"
+	cont="$(printf '%*s' 15 '')"
+	ok "$E_LABEL · доступность: $sc"
+	wrap_chain "    ${DIM}стратегия:${RST} " "$cont" "$av" 15
 }
 
 autopick_engine() {
@@ -2297,7 +2448,7 @@ engine_diag() {
 	fi
 	kv "Версия" "$(engine_installed_version || echo —)"
 	kv "Служба" "$(engine_autostart_on && echo автозапуск || echo без автозапуска) / $(engine_running && echo работает || echo остановлена)"
-	kv "Стратегия" "$(engine_strategy_current "$e" | tr ',' '+' | sed 's/^$/—/')"
+	kv_chain "Стратегия" "$(engine_strategy_display "$e")"
 	kv "Бинарник" "$( [ -x "$E_BIN" ] && echo "$E_BIN" || echo 'не найден' )"
 	kv "LuCI" "$(pkg_installed "$E_LUCI_PKG" && echo "установлен ($E_LUCI_PKG)" || echo 'не установлен')"
 	local nftt
@@ -2328,15 +2479,20 @@ doctor() {
 
 # ── Статус ───────────────────────────────────────────────────────────────────
 engine_status_line() {
-	local e="$1" inst="" run="" av="" st=""
+	local e="$1" inst="" run="" rcol="" av="" ind="           " cont
 	set_engine "$e"
 	if engine_installed; then
 		inst="$(engine_installed_version)"
-		engine_running && run="работает" || run="остановлен"
-		av="$(engine_strategy_current "$e" | tr ',' '+')"
-		[ -n "$av" ] || av="—"
-		printf '  %b%-8s%b установлен %-16s %b%-11s%b стратегия: %s\n' "$BOLD" "$E_LABEL" "$RST" "${inst:-?}" "$([ "$run" = работает ] && printf '%s' "$GRN" || printf '%s' "$RED")" "$run" "$RST" "$av"
-		[ -f "$E_LUCI_MENU" ] && printf '           LuCI: %bда%b · /cgi-bin/luci/admin/services/%s\n' "$GRN" "$RST" "$E_SERVICE" || printf '           LuCI: %bнет пакета%b\n' "$YLW" "$RST"
+		if engine_running; then run="работает"; rcol="$GRN"; else run="остановлен"; rcol="$RED"; fi
+		printf '  %b%-8s%b установлен %s · %b%s%b\n' "$BOLD" "$E_LABEL" "$RST" "${inst:-?}" "$rcol" "$run" "$RST"
+		av="$(engine_strategy_display "$e")"
+		cont="$(printf '%*s' 22 '')"
+		wrap_chain "${ind}${DIM}стратегия:${RST} " "$cont" "$av" 22
+		if [ -f "$E_LUCI_MENU" ]; then
+			printf '%sLuCI: %bда%b · /cgi-bin/luci/admin/services/%s\n' "$ind" "$GRN" "$RST" "$E_SERVICE"
+		else
+			printf '%sLuCI: %bнет пакета%b\n' "$ind" "$YLW" "$RST"
+		fi
 	else
 		printf '  %b%-8s%b не установлен\n' "$BOLD" "$E_LABEL" "$RST"
 	fi
@@ -2357,7 +2513,7 @@ menu_strategy() {
 	while :; do
 		set_engine "$e"
 		printf '\n%bСтратегии %s%b\n' "$BOLD" "$E_LABEL" "$RST"
-		kv "Текущая" "$(engine_strategy_current "$e" | tr ',' '+' | sed 's/^$/—/')"
+		kv_chain "Текущая" "$(engine_strategy_display "$e")"
 		names="$(engine_strategy_list "$e")"
 		i=0
 		for n in $names; do
@@ -2429,7 +2585,7 @@ menu_engine() {
 		if engine_installed; then
 			kv "Версия" "$(engine_installed_version)"
 			kv "Служба" "$(engine_running && echo работает || echo остановлена) · автозапуск $(engine_autostart_on && echo вкл || echo выкл)"
-			kv "Стратегия" "$(engine_strategy_current "$e" | tr ',' '+' | sed 's/^$/—/')"
+			kv_chain "Стратегия" "$(engine_strategy_display "$e")"
 			kv "LuCI" "$(pkg_installed "$E_LUCI_PKG" && echo установлен || echo нет)"
 		else
 			kv "Состояние" "не установлен"
