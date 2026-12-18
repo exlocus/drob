@@ -16,7 +16,7 @@ DROB_ZM_REPO="StressOzz/Zapret-Manager"
 DROB_ZM_RAW="https://raw.githubusercontent.com/$DROB_ZM_REPO/refs/heads/main"
 DROB_FLOWSEAL_REPO="Flowseal/zapret-discord-youtube"
 DROB_FLOWSEAL_RAW="https://raw.githubusercontent.com/$DROB_FLOWSEAL_REPO/main"
-DROB_RKN_URL="https://raw.githubusercontent.com/IndeecFOX/zapret4rocket/refs/heads/master/extra_strats/TCP/RKN/List.txt"
+DROB_RKN_URL="${DROB_RKN_URL:-https://raw.githubusercontent.com/IndeecFOX/zapret4rocket/refs/heads/master/extra_strats/TCP/RKN/List.txt}"
 Z1_PORTS_UDP="88,1024-2407,2409-4499,4502-19293,19345-49999,50101-65535"
 Z1_PORTS_TCP="2099,2802,2302,2502,3478-3480,3724,6000-8000,8085,8090,8100,8903,8904,25565,27015-27030,27036-27037,35500-35600,50001,60442"
 DROB_LOG="$DROB_TMP/drob.log"
@@ -1013,12 +1013,16 @@ engine_installed() {
 	[ -x "$E_INIT" ] || [ -f "$E_UCI_CONFIG" ]
 }
 
-engine_running() {
+engine_pids() {
 	if [ "$E" = zapret ]; then
-		pgrep -f "$E_PROC" >/dev/null 2>&1
+		pgrep -f "$E_PROC" 2>/dev/null
 	else
-		pgrep -f 'nfqws2' >/dev/null 2>&1
+		pgrep -f 'nfqws2' 2>/dev/null
 	fi
+}
+
+engine_running() {
+	engine_pids >/dev/null 2>&1
 }
 
 engine_installed_version() {
@@ -1056,11 +1060,23 @@ uci_sync_engine() {
 
 engine_restart() {
 	[ -x "$E_INIT" ] || { err "$E_LABEL не установлен"; return 1; }
+	local old now p fresh i=0
 	uci_sync_engine
+	old="$(engine_pids | tr '\n' ' ')"
 	"$E_INIT" restart >/dev/null 2>&1 || true
-	local i=0
-	while [ "$i" -lt 10 ]; do
-		engine_running && return 0
+	while [ "$i" -lt 12 ]; do
+		now="$(engine_pids | tr '\n' ' ')"
+		if [ -n "$now" ]; then
+			[ -z "$old" ] && return 0
+			fresh=0
+			for p in $now; do
+				case " $old " in
+					*" $p "*) ;;
+					*) fresh=1; break ;;
+				esac
+			done
+			[ "$fresh" = 1 ] && return 0
+		fi
 		i=$((i + 1)); sleep 1
 	done
 	return 1
