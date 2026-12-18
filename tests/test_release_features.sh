@@ -79,6 +79,24 @@ test_settings_and_self_update() {
 	assert_eq "$rc" "0" "self-update dev повторно: rc=0"
 	assert_contains "$out" "последн" "self-update dev повторно: сообщение об актуальности"
 
+	# dev с SHA-256 (64 hex) — как в репозитории exlocus/drob.
+	drob_setting_set branch dev
+	printf '#!/bin/sh\nDROB_VERSION="1.0.0"\necho old\n' > "$selfp"
+	printf '# old %s\n' "$(date +%s)" >> "$selfp"
+	http_get() {
+		case "$1" in
+			*api.github.com/repos/*/commits/dev*)
+				printf '{\n  "sha": "c3b0eec49ff6b98b62c9cb97716b5958aada3af3762a2a19349e4b2a76d8044d"\n}\n' > "$2"; return 0 ;;
+			*raw.githubusercontent.com/*/dev/drob*)
+				printf '#!/bin/sh\nDROB_VERSION="2.0.0-dev"\necho new\n' > "$2"; return 0 ;;
+			*) return 1 ;;
+		esac
+	}
+	self_update_apply 1 >/dev/null 2>&1; rc=$?
+	assert_eq "$rc" "0" "self-update dev SHA-256: успешное обновление"
+	assert_contains "$(cat "$selfp")" 'DROB_VERSION="2.0.0-dev"' "self-update dev SHA-256: скрипт заменён"
+	assert_eq "$(drob_setting_get self_id "")" "c3b0eec49ff6b98b62c9cb97716b5958aada3af3762a2a19349e4b2a76d8044d" "self-update dev SHA-256: сохранён 64-символьный sha"
+
 	# main: берём последний релиз (tag_name) и raw по тегу.
 	drob_setting_set branch main
 	http_get() {

@@ -820,7 +820,7 @@ self_resolve_target() {
 	SELF_URL=""
 	if [ "$branch" = dev ]; then
 		if http_get "https://api.github.com/repos/$DROB_REPO/commits/dev" "$out" 15; then
-			id="$(grep -o '"sha"[[:space:]]*:[[:space:]]*"[0-9a-f]\{40\}"' "$out" 2>/dev/null | head -n 1 | sed 's/.*"\([0-9a-f]\{40\}\)"$/\1/')"
+			id="$(grep -o '"sha"[[:space:]]*:[[:space:]]*"[0-9a-f]\{40,64\}"' "$out" 2>/dev/null | head -n 1 | sed 's/.*"\([0-9a-f]\{40,64\}\)"$/\1/')"
 		fi
 		[ -n "${id:-}" ] || id="dev"
 		SELF_ID="$id"
