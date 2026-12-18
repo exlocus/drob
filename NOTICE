@@ -1,0 +1,20 @@
+drob
+Copyright (c) 2026 drob contributors
+
+This project is a from-scratch console manager inspired by the ideas and
+configuration formats of:
+
+  Zapret Manager (https://github.com/StressOzz/Zapret-Manager)
+  Copyright (c) StressOzz, licensed under the Apache License 2.0.
+
+  zapret and zapret2 (https://github.com/bol-van/zapret)
+  Copyright (c) bol-van, MIT License.
+
+  zapret-openwrt packages (https://github.com/remittor/zapret-openwrt)
+
+  zapret2-openwrt packages (https://github.com/alex0310/zapret2-openwrt)
+  Copyright (c) alex0310, MIT License.
+
+Bundled Zapret v1-v10 strategy definitions and the extended Zapret2 strategy
+configuration are derived from Zapret Manager (Apache-2.0) and retain their
+original license terms.
