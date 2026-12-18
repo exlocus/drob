@@ -2396,7 +2396,7 @@ z2_desired_sections() {
 
 smart_eval_profile() {
 	local prof="$1" urls="$2" cur_ok="$3" ctrl_ok="$4" log="$5" res="$6"
-	local c s sc glog best="" bestok=0 bestfrac="" bestlog idx=0 ncands=0 cands="" ok total need sel=0
+	local c s sc glog best="" bestok=0 bestavg=0 bestfrac="" bestlog idx=0 ncands=0 cands="" ok total need sel=0 avg take
 	mkdir -p "$DROB_TMP"
 	for s in $(z2_sections); do
 		[ "$(strategy_profile zapret2 "$s")" = "$prof" ] || continue
@@ -2421,19 +2421,31 @@ smart_eval_profile() {
 		sleep 1
 		glog="$DROB_TMP/smart-detail.$$.$idx"
 		sc="$(probe_urls "$urls" "$glog")"
+		avg="$(cat "$glog.avg" 2>/dev/null || echo 0)"
 		{
-			printf '\n=== %s [%s, %s] ===\n' "$c" "$(profile_label "$prof")" "$sc"
+			printf '\n=== %s [%s, %s, avg=%sms] ===\n' "$c" "$(profile_label "$prof")" "$sc" "${avg:-0}"
 			cat "$glog" 2>/dev/null
 		} >> "$log"
-		test_print_score "$c [$(profile_label "$prof")]" "$sc"
+		test_print_score "$c [$(profile_label "$prof")]" "$sc" "$avg"
 		ok="${sc%%/*}"
-		if [ -z "$best" ] || [ "${ok:-0}" -gt "${bestok:-0}" ]; then
+		take=0
+		if [ -z "$best" ]; then
+			take=1
+		elif [ "${ok:-0}" -gt "${bestok:-0}" ]; then
+			take=1
+		elif [ "${ok:-0}" = "${bestok:-0}" ]; then
+			if [ "${avg:-0}" -gt 0 ] 2>/dev/null && { [ "${bestavg:-0}" -le 0 ] || [ "${avg:-0}" -lt "${bestavg:-0}" ]; }; then
+				take=1
+			fi
+		fi
+		if [ "$take" = 1 ]; then
 			best="$c"
 			bestok="${ok:-0}"
+			bestavg="${avg:-0}"
 			bestfrac="$sc"
 			cp -f "$glog" "$bestlog" 2>/dev/null || true
 		fi
-		rm -f "$glog"
+		rm -f "$glog" "$glog.avg"
 	done
 	total="$(test_url_count "$urls")"
 	need="$(smart_need "$total")"
@@ -2537,9 +2549,11 @@ smart_residual_blocked() {
 	awk '
 		FNR == NR {
 			if ($0 ~ /^\[FAIL\] /) {
-				sub(/^\[FAIL\] /, "")
-				sub(/[ \t].*$/, "")
-				fail[$0] = 1
+				line = $0
+				sub(/^\[FAIL\] /, "", line)
+				if (line ~ /\(dns\)[ \t]*$/) next
+				sub(/[ \t].*$/, "", line)
+				fail[line] = 1
 			}
 			next
 		}
@@ -2652,7 +2666,7 @@ smart_synthesize_profile() {
 			printf '\n=== %s [своя: %s, %s] ===\n' "$name" "$desc" "$sc"
 			cat "$glog" 2>/dev/null
 		} >> "$log"
-		test_print_score "$name [своя: $desc]" "$sc"
+		test_print_score "$name [своя: $desc]" "$sc" "$(cat "$glog.avg" 2>/dev/null || echo 0)"
 		rm -f "$glog"
 		okn="${sc%%/*}"
 		if [ "${okn:-0}" -gt "${best_ok:-0}" ] 2>/dev/null \
@@ -2786,21 +2800,21 @@ z2_smart_autopick() {
 	engine_stop >/dev/null 2>&1 || true
 	ctrl_frac_general="$(probe_urls "$url_general" "$DROB_TMP/smart-ctrl-general.log")"
 	ctrl_ok_general="${ctrl_frac_general%%/*}"
-	test_print_score "Контроль [основные · без Zapret2]" "$ctrl_frac_general"
+	test_print_score "Контроль [основные · без Zapret2]" "$ctrl_frac_general" "$(cat "$DROB_TMP/smart-ctrl-general.log.avg" 2>/dev/null || echo 0)"
 	{
 		printf '\n=== Контроль [основные] %s ===\n' "$ctrl_frac_general"
 		cat "$DROB_TMP/smart-ctrl-general.log" 2>/dev/null
 	} >> "$log"
 	ctrl_frac_youtube="$(probe_urls "$url_youtube" "$DROB_TMP/smart-ctrl-youtube.log")"
 	ctrl_ok_youtube="${ctrl_frac_youtube%%/*}"
-	test_print_score "Контроль [YouTube · без Zapret2]" "$ctrl_frac_youtube"
+	test_print_score "Контроль [YouTube · без Zapret2]" "$ctrl_frac_youtube" "$(cat "$DROB_TMP/smart-ctrl-youtube.log.avg" 2>/dev/null || echo 0)"
 	{
 		printf '\n=== Контроль [YouTube] %s ===\n' "$ctrl_frac_youtube"
 		cat "$DROB_TMP/smart-ctrl-youtube.log" 2>/dev/null
 	} >> "$log"
 	ctrl_frac_discord="$(probe_urls "$url_discord" "$DROB_TMP/smart-ctrl-discord.log")"
 	ctrl_ok_discord="${ctrl_frac_discord%%/*}"
-	test_print_score "Контроль [Discord · без Zapret2]" "$ctrl_frac_discord"
+	test_print_score "Контроль [Discord · без Zapret2]" "$ctrl_frac_discord" "$(cat "$DROB_TMP/smart-ctrl-discord.log.avg" 2>/dev/null || echo 0)"
 	{
 		printf '\n=== Контроль [Discord] %s ===\n' "$ctrl_frac_discord"
 		cat "$DROB_TMP/smart-ctrl-discord.log" 2>/dev/null
@@ -2826,7 +2840,7 @@ z2_smart_autopick() {
 	if [ "$act_general" = 1 ]; then
 		cur_frac_general="$(probe_urls "$url_general" "$DROB_TMP/smart-current-general.log")"
 		cur_ok_general="${cur_frac_general%%/*}"
-		test_print_score "Текущая [основные] (без Zapret2: $ctrl_frac_general)" "$cur_frac_general"
+		test_print_score "Текущая [основные] (без Zapret2: $ctrl_frac_general)" "$cur_frac_general" "$(cat "$DROB_TMP/smart-current-general.log.avg" 2>/dev/null || echo 0)"
 		{
 			printf '\n=== Текущая [основные] %s (без Zapret2 %s) ===\n' "$cur_frac_general" "$ctrl_frac_general"
 			cat "$DROB_TMP/smart-current-general.log" 2>/dev/null
@@ -2842,7 +2856,7 @@ z2_smart_autopick() {
 	if [ "$act_youtube" = 1 ]; then
 		cur_frac_youtube="$(probe_urls "$url_youtube" "$DROB_TMP/smart-current-youtube.log")"
 		cur_ok_youtube="${cur_frac_youtube%%/*}"
-		test_print_score "Текущая [YouTube] (без Zapret2: $ctrl_frac_youtube)" "$cur_frac_youtube"
+		test_print_score "Текущая [YouTube] (без Zapret2: $ctrl_frac_youtube)" "$cur_frac_youtube" "$(cat "$DROB_TMP/smart-current-youtube.log.avg" 2>/dev/null || echo 0)"
 		{
 			printf '\n=== Текущая [YouTube] %s (без Zapret2 %s) ===\n' "$cur_frac_youtube" "$ctrl_frac_youtube"
 			cat "$DROB_TMP/smart-current-youtube.log" 2>/dev/null
@@ -2858,7 +2872,7 @@ z2_smart_autopick() {
 	if [ "$act_discord" = 1 ]; then
 		cur_frac_discord="$(probe_urls "$url_discord" "$DROB_TMP/smart-current-discord.log")"
 		cur_ok_discord="${cur_frac_discord%%/*}"
-		test_print_score "Текущая [Discord] (без Zapret2: $ctrl_frac_discord)" "$cur_frac_discord"
+		test_print_score "Текущая [Discord] (без Zapret2: $ctrl_frac_discord)" "$cur_frac_discord" "$(cat "$DROB_TMP/smart-current-discord.log.avg" 2>/dev/null || echo 0)"
 		{
 			printf '\n=== Текущая [Discord] %s (без Zapret2 %s) ===\n' "$cur_frac_discord" "$ctrl_frac_discord"
 			cat "$DROB_TMP/smart-current-discord.log" 2>/dev/null
@@ -2989,11 +3003,17 @@ probe_entry() {
 	url="${entry#*|}"
 	why="fail"
 	if command -v curl >/dev/null 2>&1; then
-		curl -sL --connect-timeout 4 --max-time 6 --speed-time 3 --speed-limit 1 --range 0-65535 \
-			-A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) curl/8.0" -o /dev/null "$url" >/dev/null 2>&1
+		local t
+		t="$(curl -sL --connect-timeout 4 --max-time 6 --speed-time 3 --speed-limit 1 --range 0-65535 \
+			-A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) curl/8.0" -w '%{time_total}' -o /dev/null "$url" 2>/dev/null)"
 		rc=$?
 		case "$rc" in
-			0) printf '[ OK ] %s\n' "$label" > "$out.line"; : > "$out.ok"; return 0 ;;
+			0)
+				printf '[ OK ] %s\n' "$label" > "$out.line"
+				printf '%s' "$t" > "$out.time"
+				: > "$out.ok"
+				return 0
+				;;
 			6) why="dns" ;;
 			7) why="ip" ;;
 			28) why="timeout" ;;
@@ -3013,7 +3033,7 @@ probe_entry() {
 }
 
 probe_urls() {
-	local list="$1" log="$2" pdir="$DROB_TMP/probe.$$" par line idx=0 jobs=0 total=0 ok=0 i
+	local list="$1" log="$2" pdir="$DROB_TMP/probe.$$" par line idx=0 jobs=0 total=0 ok=0 i times="" tval avg=0
 	par="${DROB_TEST_PARALLEL:-8}"
 	case "$par" in ''|*[!0-9]*) par=8 ;; esac
 	[ "$par" -ge 1 ] 2>/dev/null || par=1
@@ -3031,11 +3051,21 @@ probe_urls() {
 	wait
 	i=1
 	while [ "$i" -le "$total" ]; do
-		[ -f "$pdir/$i.ok" ] && ok=$((ok + 1))
+		if [ -f "$pdir/$i.ok" ]; then
+			ok=$((ok + 1))
+			if [ -f "$pdir/$i.time" ]; then
+				tval="$(cat "$pdir/$i.time" 2>/dev/null)"
+				[ -n "$tval" ] && times="$times $tval"
+			fi
+		fi
 		[ -f "$pdir/$i.line" ] && cat "$pdir/$i.line" >> "$log"
 		i=$((i + 1))
 	done
 	rm -rf "$pdir"
+	if [ -n "$times" ]; then
+		avg="$(awk -v t="$times" 'BEGIN{n=split(t,a," "); s=0; c=0; for(i=1;i<=n;i++) if(a[i]!=""){s+=a[i]; c++} if(c>0) printf "%d", (s/c)*1000; else print 0}')"
+	fi
+	printf '%s' "$avg" > "$log.avg"
 	printf '%s/%s' "$ok" "$total"
 }
 
@@ -3051,14 +3081,18 @@ test_print_log() {
 }
 
 test_print_score() {
-	local label="$1" sc="$2" okc tot
+	local label="$1" sc="$2" avg="${3:-}" okc tot extra="" cs
 	okc="${sc%%/*}"; tot="${sc##*/}"
+	if [ -n "$avg" ] && [ "${avg:-0}" -gt 0 ] 2>/dev/null; then
+		cs=$(( (avg + 5) / 10 ))
+		extra="$(printf ' · ср. %d.%02d с' $((cs / 100)) $((cs % 100)))"
+	fi
 	if [ "${tot:-0}" -gt 0 ] 2>/dev/null && [ "$okc" = "$tot" ]; then
-		printf '  %b✓%b %s · %s\n' "$GRN" "$RST" "$label" "$sc"
+		printf '  %b✓%b %s · %s%s\n' "$GRN" "$RST" "$label" "$sc" "$extra"
 	elif [ "${okc:-0}" -gt 0 ] 2>/dev/null; then
-		printf '  %b!%b %s · %s\n' "$YLW" "$RST" "$label" "$sc"
+		printf '  %b!%b %s · %s%s\n' "$YLW" "$RST" "$label" "$sc" "$extra"
 	else
-		printf '  %b✗%b %s · %s\n' "$RED" "$RST" "$label" "$sc"
+		printf '  %b✗%b %s · %s%s\n' "$RED" "$RST" "$label" "$sc" "$extra"
 	fi
 }
 
@@ -3101,7 +3135,7 @@ cmd_test_engine() {
 		glog="$DROB_TMP/test-$e-$cat.log"
 		sc="$(probe_urls "$urls" "$glog")"
 		test_print_log "$glog"
-		test_print_score "Результат $label" "$sc"
+		test_print_score "Результат $label" "$sc" "$(cat "$glog.avg" 2>/dev/null || echo 0)"
 		{
 			printf '=== %s [%s] %s ===\n' "$E_LABEL" "$label" "$sc"
 			cat "$glog"

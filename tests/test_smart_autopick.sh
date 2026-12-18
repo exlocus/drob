@@ -187,10 +187,10 @@ test_synthesis() {
 	z2_sections() { printf 'v7\ndrob_auto_general_tls_1\n'; }
 	assert_eq "$(z2_new_auto_name general_tls)" "drob_auto_general_tls_2" "new_auto_name уникальный"
 
-	# smart_residual_blocked
-	printf '[ OK ] a\n[FAIL] b (dns)\n[FAIL] c (timeout)\n' > "$TEST_TMP/ctrl.log"
-	printf '[ OK ] a\n[ OK ] b\n[FAIL] c (timeout)\n' > "$TEST_TMP/best.log"
-	assert_eq "$(smart_residual_blocked "$TEST_TMP/ctrl.log" "$TEST_TMP/best.log")" "1" "residual_blocked считает оставшийся заблокированный домен"
+	# smart_residual_blocked: DNS-ошибки не считаем остаточными (стратегия их не лечит)
+	printf '[ OK ] x\n[FAIL] a (timeout)\n[FAIL] b (dns)\n[FAIL] c (dns)\n' > "$TEST_TMP/ctrl.log"
+	printf '[ OK ] x\n[FAIL] a (timeout)\n[FAIL] b (dns)\n[ OK ] c\n' > "$TEST_TMP/best.log"
+	assert_eq "$(smart_residual_blocked "$TEST_TMP/ctrl.log" "$TEST_TMP/best.log")" "1" "residual_blocked считает только не-DNS остаточные сбои"
 
 	# smart_generate_variants: лимит и мутации
 	local vdir="$TEST_TMP/variants"
@@ -299,6 +299,58 @@ test_regressions() {
 }
 
 test_regressions
+
+test_latency_selection() {
+	local out sc
+	# Перезагружаем библиотеку, чтобы вернуть настоящие функции после заглушек.
+	. "$TEST_TMP/lib.sh"
+	init_colors
+	DROB_TMP="$TEST_TMP/tmp"
+	DROB_Z2_CONFIG="$TEST_TMP/zapret2.conf"
+	export DROB_TMP DROB_Z2_CONFIG
+	# probe_urls: средняя задержка по успешным доменам в мс
+	cat > "$TEST_TMP/probe2.txt" <<'EOF'
+a|https://a/
+b|https://b/
+EOF
+	probe_entry() {
+		local entry="$1" out="$2" label="${1%%|*}"
+		printf '[ OK ] %s\n' "$label" > "$out.line"
+		: > "$out.ok"
+		case "$label" in
+			a) printf '0.100' > "$out.time" ;;
+			*) printf '0.300' > "$out.time" ;;
+		esac
+		return 0
+	}
+	: > "$TEST_TMP/probe2.log"
+	sc="$(probe_urls "$TEST_TMP/probe2.txt" "$TEST_TMP/probe2.log")"
+	assert_eq "$sc" "2/2" "probe_urls: счётчик ok/total"
+	assert_eq "$(cat "$TEST_TMP/probe2.log.avg" 2>/dev/null)" "200" "probe_urls: средняя задержка 200 мс"
+
+	# smart_eval_profile: при равном числе ok выбирает более быструю стратегию
+	z2_sections() { printf 'v1\nv2\n'; }
+	engine_strategy_set() { printf '%s' "$2" > "$TEST_TMP/lat_state"; return 0; }
+	probe_urls() {
+		local st avg
+		st="$(cat "$TEST_TMP/lat_state" 2>/dev/null)"
+		case "$st" in
+			v1) avg=500 ;;
+			*) avg=120 ;;
+		esac
+		printf '[ OK ] a\n[ OK ] b\n[ OK ] c\n[ OK ] d\n' > "$2"
+		printf '%s' "$avg" > "$2.avg"
+		printf '4/4'
+	}
+	printf 'a|https://a/\nb|https://b/\nc|https://c/\nd|https://d/\n' > "$TEST_TMP/lat_urls.txt"
+	: > "$TEST_TMP/lat.log"; : > "$TEST_TMP/lat.res"
+	smart_eval_profile general_tls "$TEST_TMP/lat_urls.txt" 2 2 "$TEST_TMP/lat.log" "$TEST_TMP/lat.res" >/dev/null 2>&1
+	assert_eq "$(cat "$TEST_TMP/lat.res")" "v2 4 4 4/4 1" "smart_eval: при равных ok выбирает быструю v2"
+	out="$(init_colors; test_print_score "v2" "4/4" 120)"
+	assert_line_has "$out" "0.12" "test_print_score показывает среднюю задержку"
+}
+
+test_latency_selection
 
 test_smart_autopick_flow() {
 	local out logf
