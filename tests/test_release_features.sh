@@ -242,7 +242,6 @@ EOF
 --filter-tcp=443
 --dpi-desync=fake
 EOF
-	assert_eq "$(z1_current_opt_dummy 2>/dev/null || true)" "" "z1: плейсхолдер"
 	assert_contains "$(z1_get_body v7)" "--hostlist-exclude" "z1_get_body v7 из кэша"
 	assert_contains "$(z1_get_body Flowseal_ALT)" "--dpi-desync=fake" "z1_get_body Flowseal"
 	z1_build_block "$TEST_TMP/z1blk" v7 Yv05 Dv3 gVideo2
@@ -291,10 +290,28 @@ EOF
 	assert_contains "$out" "--hostlist=/opt/zapret/ipset/zapret-hosts-user.txt" "rkn patch on: hostlist user"
 	assert_contains "$out" "--hostlist=/opt/zapret/ipset/zapret-hosts-rkn.txt" "rkn patch on: hostlist rkn"
 	assert_not_contains "$out" "hostlist-exclude" "rkn patch on: exclude заменён"
+	if rkn_patch_body_file on "$f"; then
+		echo "ok: rkn patch on повторно: идемпотентно"
+	else
+		echo "FAIL: rkn patch on повторно должен быть идемпотентным"; FAILS=$((FAILS + 1))
+	fi
 	rkn_patch_body_file off "$f"
 	out="$(cat "$f")"
 	assert_contains "$out" "--hostlist-exclude=/opt/zapret/ipset/zapret-hosts-user-exclude.txt" "rkn patch off: exclude восстановлен"
 	assert_not_contains "$out" "zapret-hosts-rkn" "rkn patch off: rkn убран"
+	if rkn_patch_body_file off "$f"; then
+		echo "ok: rkn patch off повторно: идемпотентно"
+	else
+		echo "FAIL: rkn patch off повторно должен быть идемпотентным"; FAILS=$((FAILS + 1))
+	fi
+	# Файл без подходящих строк не должен включать режим РКН.
+	printf '%s\n' '--filter-tcp=443' '--dpi-desync=fake' > "$f.bad"
+	if rkn_patch_body_file on "$f.bad"; then
+		echo "FAIL: rkn patch on без exclude должен отклоняться"; FAILS=$((FAILS + 1))
+	else
+		echo "ok: rkn patch on без exclude отклоняется"
+	fi
+	rm -f "$f.bad"
 
 	# refresh_tests с имитацией GitHub data/
 	http_get() {

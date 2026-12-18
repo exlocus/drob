@@ -221,19 +221,28 @@ drob $DROB_VERSION — менеджер Zapret и Zapret2 для OpenWrt
   drob status                         состояние обоих движков
   drob install <zapret|zapret2>       установить движок и LuCI-пакет
   drob remove <zapret|zapret2>        удалить движок и LuCI-пакет
-  drob update [zapret|zapret2|all]    обновить до последнего релиза
+  drob update [zapret|zapret2|all|drob] обновить движок или сам drob
+  drob self-update                    обновить drob из выбранной ветки
+  drob refresh [strategies|tests|rkn|all] обновить каталоги, тесты и РКН
   drob start|stop|restart <engine>    управление службой
   drob enable|disable <engine>        автозапуск при загрузке роутера
   drob strategy list <engine>         список стратегий
   drob strategy current <engine>      текущая стратегия
   drob strategy set <engine> <name>   применить стратегию
-  drob test <engine>                  проверить текущую стратегию по доменам
-  drob autopick <engine> [all]        умный подбор (Zapret2: композит; all — + свои)
-  drob lists show <engine>            показать списки доменов и IP
-  drob lists add <engine> <user|exclude|ip> <value>
-  drob lists clear <engine> <user|exclude|ip>
-  drob blobs <engine>                 fake-файлы и блобы
-  drob settings show <engine>         основные параметры
+  drob compose <engine> [names...]    собрать стратегию вручную (без имён — меню)
+  drob test <engine> [general|youtube|discord|all] проверить текущую стратегию
+  drob autopick <engine> [general|youtube|discord|all] [--synth] умный подбор
+  drob lists show <engine>            списки доменов и IP
+  drob lists add <engine> <user|exclude|ip|rkn> <value>
+  drob lists clear <engine> <user|exclude|ip|rkn>
+  drob lists update-rkn               обновить список РКН
+  drob lists rkn <zapret|zapret2> <on|off> включить/выключить списки РКН
+  drob blobs <engine>                 fake-файлы и blobs
+  drob settings                       настройки drob (ветка, автообновление)
+  drob settings branch [dev|main]     ветка самообновления drob
+  drob settings auto-update [on|off]  автообновление drob
+  drob settings auto-data [on|off]    автообновление каталогов и списков
+  drob settings show <engine>         основные параметры движка
   drob settings ports <engine> <tcp> <udp>
   drob settings ipv6 <engine> <on|off>
   drob backup <engine>                резервная копия конфигурации
@@ -243,6 +252,8 @@ drob $DROB_VERSION — менеджер Zapret и Zapret2 для OpenWrt
   drob version | help
 
 Опции: --yes (без вопросов), --quiet, --no-color, --no-pause.
+Переменные: DROB_NO_AUTO_REFRESH=1 (отключить автообновление в этом запуске),
+DROB_NO_SELF_UPDATE=1, DROB_NO_DATA_REFRESH=1, DROB_DATA_TTL, DROB_SELF_TTL.
 EOF
 }
 
@@ -4241,10 +4252,16 @@ cmd_autostart() {
 # ── Списки РКН ───────────────────────────────────────────────────────────────
 rkn_patch_body_file() { # on|off file
 	local mode="$1" file="$2" tmp
+	local ex='--hostlist-exclude=/opt/zapret/ipset/zapret-hosts-user-exclude.txt'
+	local usr='--hostlist=/opt/zapret/ipset/zapret-hosts-user.txt'
+	local rkn='--hostlist=/opt/zapret/ipset/zapret-hosts-rkn.txt'
 	tmp="$file.rkn.$$"
 	[ -f "$file" ] || return 1
 	if [ "$mode" = on ]; then
-		grep -qxF -- '--hostlist-exclude=/opt/zapret/ipset/zapret-hosts-user-exclude.txt' "$file" || return 1
+		if ! grep -qxF -- "$ex" "$file"; then
+			grep -qxF -- "$usr" "$file" && grep -qxF -- "$rkn" "$file"
+			return $?
+		fi
 		awk 'BEGIN{EX="--hostlist-exclude=/opt/zapret/ipset/zapret-hosts-user-exclude.txt";U="--hostlist=/opt/zapret/ipset/zapret-hosts-user.txt";R="--hostlist=/opt/zapret/ipset/zapret-hosts-rkn.txt"}
 			$0==EX { print U; print R; next }
 			{ print }' "$file" > "$tmp" || { rm -f "$tmp"; return 1; }
