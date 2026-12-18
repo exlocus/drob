@@ -206,8 +206,8 @@ drob $DROB_VERSION — менеджер Zapret и Zapret2 для OpenWrt
   drob strategy list <engine>         список стратегий
   drob strategy current <engine>      текущая стратегия
   drob strategy set <engine> <name>   применить стратегию
-  drob test <engine>                  проверить доступность сайтов
-  drob autopick <engine> [all]        подобрать лучшую стратегию
+  drob test <engine>                  проверить текущую стратегию по доменам
+  drob autopick <engine> [all]        умный подбор (Zapret2: композит; all — + свои)
   drob lists show <engine>            показать списки доменов и IP
   drob lists add <engine> <user|exclude|ip> <value>
   drob lists clear <engine> <user|exclude|ip>
@@ -2701,6 +2701,7 @@ smart_restore_backup() {
 		cp -f "$SMART_BAK" "$DROB_Z2_CONFIG" 2>/dev/null || true
 		rm -f "$SMART_BAK"
 	fi
+	rm -f /tmp/.uci/zapret2 2>/dev/null || true
 	SMART_BAK=""
 	uci_sync_engine 2>/dev/null || true
 	if [ "${SMART_WAS_RUNNING:-1}" = 1 ]; then
@@ -2743,7 +2744,7 @@ z2_smart_autopick() {
 	trap 'smart_abort_restore' INT TERM HUP
 	orig_enabled="$(engine_strategy_current zapret2 | tr ',' ' ')"
 	heading "Умный подбор Zapret2"
-	kv "Кандидатов" "$(z2_sections | grep -c . 2>/dev/null || echo 0)"
+	kv "Кандидатов" "$(z2_sections | grep -c . 2>/dev/null)"
 	kv_chain "Текущая" "$(engine_strategy_display zapret2)"
 
 	info "Готовим домены для тестирования…"
@@ -3516,12 +3517,21 @@ menu_test() {
 	engine_installed || { err "$E_LABEL не установлен"; return 1; }
 	while :; do
 		printf '\n%bПроверка и подбор: %s%b\n' "$BOLD" "$E_LABEL" "$RST"
-		cat <<'EOF'
+		if [ "$e" = zapret2 ]; then
+			cat <<'EOF'
+  1. Проверить текущую стратегию
+  2. Умный подбор (композит из готовых)
+  3. Умный подбор + свои стратегии
+  b. Назад
+EOF
+		else
+			cat <<'EOF'
   1. Проверить текущую стратегию
   2. Подобрать лучшую стратегию (v1–v10)
   3. Подобрать среди всех стратегий
   b. Назад
 EOF
+		fi
 		printf '  Выбор: '; read -r c
 		case "$c" in
 			1) cmd_test_engine "$e"; pause ;;
