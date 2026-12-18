@@ -2447,6 +2447,232 @@ smart_eval_profile() {
 	fi
 }
 
+z2_get_script() {
+	local name="$1"
+	awk -v want="$name" '
+		BEGIN { q = sprintf("%c", 39); insec = 0; inscript = 0 }
+		/^config strategy / {
+			n = split($0, a, q)
+			insec = (n >= 2 && a[2] == want)
+			inscript = 0
+			next
+		}
+		/^config / { insec = 0; inscript = 0; next }
+		!insec { next }
+		inscript {
+			line = $0
+			if (length(line) > 0 && substr(line, length(line), 1) == q) {
+				print substr(line, 1, length(line) - 1)
+				exit
+			}
+			print line
+			next
+		}
+		/^[ \t]*option script / {
+			line = $0
+			sub(/^[ \t]*option script /, "", line)
+			if (substr(line, 1, 1) == q) line = substr(line, 2)
+			if (length(line) > 0 && substr(line, length(line), 1) == q) {
+				print substr(line, 1, length(line) - 1)
+				exit
+			}
+			print line
+			inscript = 1
+		}
+	' "$DROB_Z2_CONFIG" 2>/dev/null
+}
+
+z2_new_auto_name() {
+	local prof="$1" n=1 names
+	names=" $(z2_sections | tr '\n' ' ') "
+	while :; do
+		case "$names" in
+			*" drob_auto_${prof}_${n} "*) n=$((n + 1)) ;;
+			*) break ;;
+		esac
+	done
+	printf 'drob_auto_%s_%s' "$prof" "$n"
+}
+
+z2_add_auto_section() {
+	local name="$1" prof="$2" file="$3" script
+	[ -f "$file" ] || return 1
+	script="$(cat "$file")"
+	uci -q delete "zapret2.$name" 2>/dev/null || true
+	uci set "zapret2.$name=strategy" || return 1
+	uci set "zapret2.$name.enabled=0" || return 1
+	case "$prof" in
+		general_tls)
+			uci set "zapret2.$name.port=443" || return 1
+			uci add_list "zapret2.$name.filter_l3=ipv4" || return 1
+			uci add_list "zapret2.$name.protocol=tcp" || return 1
+			uci add_list "zapret2.$name.filter_l7=tls" || return 1
+			uci add_list "zapret2.$name.hostlist_exclude=list_hosts_user_exclude" || return 1
+			uci add_list "zapret2.$name.hostlist_exclude=list_hosts_youtube" || return 1
+			;;
+		youtube_tls)
+			uci set "zapret2.$name.port=443" || return 1
+			uci add_list "zapret2.$name.filter_l3=ipv4" || return 1
+			uci add_list "zapret2.$name.protocol=tcp" || return 1
+			uci add_list "zapret2.$name.filter_l7=tls" || return 1
+			uci add_list "zapret2.$name.hostlist=list_hosts_youtube" || return 1
+			;;
+		discord_main)
+			uci set "zapret2.$name.port=443" || return 1
+			uci add_list "zapret2.$name.filter_l3=ipv4" || return 1
+			uci add_list "zapret2.$name.protocol=tcp" || return 1
+			uci add_list "zapret2.$name.filter_l7=tls" || return 1
+			uci add_list "zapret2.$name.filter_l7=discord" || return 1
+			uci add_list "zapret2.$name.hostlist=list_hosts_discord" || return 1
+			;;
+		*) return 1 ;;
+	esac
+	uci set "zapret2.$name.script=$script" || return 1
+	uci commit zapret2 2>/dev/null || true
+	return 0
+}
+
+smart_residual_blocked() {
+	local ctrl="$1" best="$2"
+	awk '
+		FNR == NR {
+			if ($0 ~ /^\[FAIL\] /) {
+				sub(/^\[FAIL\] /, "")
+				sub(/[ \t].*$/, "")
+				fail[$0] = 1
+			}
+			next
+		}
+		$0 ~ /^\[ OK \] / {
+			sub(/^\[ OK \] /, "")
+			sub(/[ \t].*$/, "")
+			ok[$0] = 1
+		}
+		END {
+			n = 0
+			for (f in fail) if (!(f in ok)) n++
+			print n
+		}
+	' "$ctrl" "$best" 2>/dev/null
+}
+
+smart_generate_variants() {
+	local prof="$1" template="$2" externals="$3" outdir="$4" max="$5"
+	local orig ext script count=0 idx=0 ops op kind val new num desc
+	[ -n "$prof" ] || return 1
+	mkdir -p "$outdir" || return 1
+	rm -f "$outdir"/*.script "$outdir"/*.desc 2>/dev/null || true
+	case "$max" in ''|*[!0-9]*) max=8 ;; esac
+	[ "$max" -ge 1 ] 2>/dev/null || { printf '0'; return 0; }
+	orig="$(z2_get_script "$template")"
+	[ -n "$orig" ] || { printf '0'; return 0; }
+	local ext_limit=0
+	if [ -n "$externals" ] && [ "$max" -ge 2 ]; then
+		if [ "$max" -ge 4 ]; then ext_limit=2; else ext_limit=1; fi
+	fi
+	for ext in $externals; do
+		[ "$count" -ge "$ext_limit" ] && break
+		[ -n "$ext" ] || continue
+		[ "$ext" = "$template" ] && continue
+		script="$(z2_get_script "$ext")"
+		[ -n "$script" ] || continue
+		[ "$script" = "$orig" ] && continue
+		idx=$((idx + 1))
+		num="$(printf '%02d' "$idx")"
+		printf 'clone:%s\n' "$ext" > "$outdir/$num.desc"
+		printf '%s\n' "$script" > "$outdir/$num.script"
+		count=$((count + 1))
+	done
+	ops="R:4 S:681 R:6 S:620 R:10 S:582 R:12 S:336 R:2 S:284 R:16 S:1 S:2108"
+	for op in $ops; do
+		[ "$count" -ge "$max" ] && break
+		kind="${op%%:*}"
+		val="${op#*:}"
+		case "$kind" in
+			R) new="$(printf '%s\n' "$orig" | sed "s/repeats=[0-9][0-9]*/repeats=$val/g")" ;;
+			S) new="$(printf '%s\n' "$orig" | sed "s/seqovl=[0-9][0-9]*/seqovl=$val/g")" ;;
+			*) continue ;;
+		esac
+		[ -n "$new" ] || continue
+		[ "$new" = "$orig" ] && continue
+		idx=$((idx + 1))
+		num="$(printf '%02d' "$idx")"
+		if [ "$kind" = R ]; then desc="repeats=$val"; else desc="seqovl=$val"; fi
+		printf '%s\n' "$desc" > "$outdir/$num.desc"
+		printf '%s\n' "$new" > "$outdir/$num.script"
+		count=$((count + 1))
+	done
+	printf '%s' "$count"
+}
+
+smart_synthesize_profile() {
+	local prof="$1" urls="$2" cur_ok="$3" ctrl_ok="$4" best_name="$5" best_ok="$6" best_frac="$7"
+	local best_log="$8" ctrl_log="$9" log="${10}" res="${11}" ext="${12}" total="${13:-}"
+	local max="${DROB_SYNTH_MAX:-8}" need vdir n i name sc okn desc wname="" wok=0 wfrac="" variant script glog residual
+	case "$max" in ''|*[!0-9]*) max=8 ;; esac
+	[ "$max" -gt 32 ] && max=32
+	[ -n "$total" ] || total="$(test_url_count "$urls")"
+	printf '%s 0 0/0\n' "-" > "$res"
+	[ "$max" -gt 0 ] || return 0
+	[ -n "$best_name" ] || return 0
+	[ -n "$(z2_get_script "$best_name")" ] || return 0
+	residual="$(smart_residual_blocked "$ctrl_log" "$best_log")"
+	[ "${residual:-0}" -gt 0 ] 2>/dev/null || return 0
+	need="$(smart_need "$total")"
+	vdir="$DROB_TMP/synth.$$"
+	rm -rf "$vdir"
+	mkdir -p "$vdir"
+	n="$(smart_generate_variants "$prof" "$best_name" "$ext" "$vdir" "$max")"
+	if [ "${n:-0}" -le 0 ] 2>/dev/null; then
+		rm -rf "$vdir"
+		return 0
+	fi
+	info "Профиль «$(profile_label "$prof")»: создаём свои стратегии (вариантов: $n, осталось заблокированных: $residual)…"
+	i=1
+	while [ "$i" -le "$n" ]; do
+		variant="$(printf '%02d' "$i")"
+		script="$vdir/$variant.script"
+		desc="$(cat "$vdir/$variant.desc" 2>/dev/null)"
+		name="$(z2_new_auto_name "$prof")"
+		if ! z2_add_auto_section "$name" "$prof" "$script"; then
+			err "Не удалось создать секцию $name — пропускаем"
+			i=$((i + 1)); continue
+		fi
+		info "Проверяем $name [своя: $desc]…"
+		if ! DROB_QUIET=1 DROB_NO_RESTART=0 engine_strategy_set zapret2 "$name" >/dev/null 2>&1; then
+			err "$name: не запустилась — пропускаем"
+			printf '\n=== %s [своя: %s, ошибка запуска] ===\n' "$name" "$desc" >> "$log"
+			engine_strategy_set zapret2 "$best_name" >/dev/null 2>&1 || true
+			i=$((i + 1)); continue
+		fi
+		sleep 1
+		glog="$DROB_TMP/synth-detail.$$.$i"
+		sc="$(probe_urls "$urls" "$glog")"
+		{
+			printf '\n=== %s [своя: %s, %s] ===\n' "$name" "$desc" "$sc"
+			cat "$glog" 2>/dev/null
+		} >> "$log"
+		test_print_score "$name [своя: $desc]" "$sc"
+		rm -f "$glog"
+		okn="${sc%%/*}"
+		if [ "${okn:-0}" -gt "${best_ok:-0}" ] 2>/dev/null \
+			&& [ "${okn:-0}" -ge $((cur_ok + need)) ] 2>/dev/null \
+			&& [ "${okn:-0}" -ge $((ctrl_ok + need)) ] 2>/dev/null \
+			&& [ "${okn:-0}" -gt "${wok:-0}" ] 2>/dev/null; then
+			wname="$name"
+			wok="$okn"
+			wfrac="$sc"
+		fi
+		i=$((i + 1))
+	done
+	rm -rf "$vdir"
+	if [ -n "$wname" ]; then
+		printf '%s %s %s\n' "$wname" "$wok" "$wfrac" > "$res"
+		ok "Своя стратегия $wname: $wfrac — лучше готовой ($best_frac)"
+	fi
+	return 0
+}
+
 z2_apply_desired() {
 	local desired="$1" flat s deleted=0
 	flat=" $(printf '%s' "$desired" | tr '\n' ' ') "
@@ -2658,6 +2884,54 @@ z2_smart_autopick() {
 			info "Профиль «$(profile_label "$prof")»: подходящих кандидатов нет — оставляем как есть"
 		fi
 	done
+
+	if [ "$with_synth" = 1 ]; then
+		local synmax="${DROB_SYNTH_MAX:-8}" ext r1 r2 r3 sres bestlog ctrllog
+		case "$synmax" in ''|*[!0-9]*) synmax=8 ;; esac
+		if [ "$synmax" -gt 0 ] 2>/dev/null; then
+			info "Проверяем необходимость собственных стратегий…"
+			for grp in general youtube discord; do
+				case "$grp" in
+					general)
+						[ "$act_general" = 1 ] || continue
+						prof=general_tls; urls="$url_general"; cur_ok="$cur_ok_general"; ctrl_ok="$ctrl_ok_general"; total="$total_general"
+						top_general="${top_general:-}"; bname="$top_general"; e2="$topok_general"; e4="$topfrac_general"
+						ext="$top_youtube $top_discord"
+						ctrllog="$DROB_TMP/smart-ctrl-general.log"
+						;;
+					youtube)
+						[ "$act_youtube" = 1 ] || continue
+						prof=youtube_tls; urls="$url_youtube"; cur_ok="$cur_ok_youtube"; ctrl_ok="$ctrl_ok_youtube"; total="$total_youtube"
+						bname="$top_youtube"; e2="$topok_youtube"; e4="$topfrac_youtube"
+						ext="$top_general $top_discord"
+						ctrllog="$DROB_TMP/smart-ctrl-youtube.log"
+						;;
+					discord)
+						[ "$act_discord" = 1 ] || continue
+						prof=discord_main; urls="$url_discord"; cur_ok="$cur_ok_discord"; ctrl_ok="$ctrl_ok_discord"; total="$total_discord"
+						bname="$top_discord"; e2="$topok_discord"; e4="$topfrac_discord"
+						ext="$top_general $top_youtube"
+						ctrllog="$DROB_TMP/smart-ctrl-discord.log"
+						;;
+				esac
+				[ -n "$bname" ] || continue
+				bestlog="$DROB_TMP/smart-best-$prof.log"
+				sres="$DROB_TMP/smart-synth-$grp.res"
+				smart_synthesize_profile "$prof" "$urls" "$cur_ok" "$ctrl_ok" "$bname" "$e2" "$e4" "$bestlog" "$ctrllog" "$log" "$sres" "$ext" "$total"
+				r1="-"; r2=0; r3="0/0"
+				read -r r1 r2 r3 < "$sres" || true
+				if [ -n "$r1" ] && [ "$r1" != "-" ]; then
+					case "$grp" in
+						general) dec_general="$r1"; selfrac_general="$r3" ;;
+						youtube) dec_youtube="$r1"; selfrac_youtube="$r3" ;;
+						discord) dec_discord="$r1"; selfrac_discord="$r3" ;;
+					esac
+				fi
+			done
+		else
+			info "Генерация собственных стратегий отключена (DROB_SYNTH_MAX=0)"
+		fi
+	fi
 
 	if [ "$evaluated_any" = 0 ]; then
 		info "Изменения не требуются — конфигурация оставлена без изменений"

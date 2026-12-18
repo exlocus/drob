@@ -174,6 +174,93 @@ test_smart_eval_profile() {
 test_desired_sections
 test_smart_eval_profile
 
+test_synthesis() {
+	local out n
+	# z2_get_script
+	out="$(z2_get_script v7)"
+	assert_line_has "$out" "--payload=tls_client_hello" "get_script v7: payload"
+	assert_line_has "$out" "repeats=8" "get_script v7: repeats=8"
+	assert_line_lacks "$out" "config strategy" "get_script v7: без заголовка секции"
+	assert_eq "$(z2_get_script no_such_section_xyz)" "" "get_script: несуществующая секция пуста"
+
+	# z2_new_auto_name
+	z2_sections() { printf 'v7\ndrob_auto_general_tls_1\n'; }
+	assert_eq "$(z2_new_auto_name general_tls)" "drob_auto_general_tls_2" "new_auto_name уникальный"
+
+	# smart_residual_blocked
+	printf '[ OK ] a\n[FAIL] b (dns)\n[FAIL] c (timeout)\n' > "$TEST_TMP/ctrl.log"
+	printf '[ OK ] a\n[ OK ] b\n[FAIL] c (timeout)\n' > "$TEST_TMP/best.log"
+	assert_eq "$(smart_residual_blocked "$TEST_TMP/ctrl.log" "$TEST_TMP/best.log")" "1" "residual_blocked считает оставшийся заблокированный домен"
+
+	# smart_generate_variants: лимит и мутации
+	local vdir="$TEST_TMP/variants"
+	rm -rf "$vdir"
+	n="$(smart_generate_variants general_tls v7 "" "$vdir" 3)"
+	assert_eq "$n" "3" "generate_variants уважает лимит 3"
+	assert_eq "$(ls "$vdir"/*.script 2>/dev/null | wc -l | tr -d ' ')" "3" "generate_variants создал 3 script-файла"
+	local first; first="$(cat "$vdir/01.script" 2>/dev/null)"
+	assert_line_has "$first" "repeats=" "generate_variants: вариант содержит repeats"
+	if [ "$first" = "$(z2_get_script v7)" ]; then
+		echo "FAIL: generate_variants: вариант совпадает с исходным"
+		FAILS=$((FAILS + 1))
+	else
+		echo "ok: generate_variants: вариант отличается от исходного"
+	fi
+
+	# smart_synthesize_profile: выбирает вариант, превысивший лучший готовый
+	printf v7 > "$TEST_TMP/v7_section_name"
+	: > "$TEST_TMP/created_sections"
+	z2_sections() { cat "$TEST_TMP/all_sections" 2>/dev/null; }
+	printf 'v7\n' > "$TEST_TMP/all_sections"
+	z2_add_auto_section() {
+		printf '%s\n' "$1" >> "$TEST_TMP/created_sections"
+		printf '%s\n' "$1" >> "$TEST_TMP/all_sections"
+		return 0
+	}
+	engine_strategy_set() { printf '%s' "$2" > "$TEST_TMP/synth_state"; return 0; }
+	probe_urls() {
+		local list="$1" log="$2" st s i
+		st="$(cat "$TEST_TMP/synth_state" 2>/dev/null)"
+		case "$st" in
+			*_1) s=10 ;;
+			*_2) s=9 ;;
+			*) s=9 ;;
+		esac
+		: > "$log"
+		i=1
+		while [ "$i" -le 12 ]; do
+			if [ "$i" -le "$s" ]; then printf '[ OK ] h%s\n' "$i" >> "$log"; else printf '[FAIL] h%s (timeout)\n' "$i" >> "$log"; fi
+			i=$((i + 1))
+		done
+		printf '%s/12' "$s"
+	}
+	printf '[ OK ] h1\n' > "$TEST_TMP/ctrl_synth.log"
+	printf '[FAIL] h9 (timeout)\n' > "$TEST_TMP/ctrl_synth.log"
+	printf '[ OK ] h1\n' > "$TEST_TMP/best_synth.log"
+	printf 'h1|https://h1/\n' > "$TEST_TMP/synth_urls.txt"
+	DROB_SYNTH_MAX=2
+	export DROB_SYNTH_MAX
+	: > "$TEST_TMP/synth.log"
+	: > "$TEST_TMP/synth.res"
+	smart_synthesize_profile general_tls "$TEST_TMP/synth_urls.txt" 7 5 v2 9 9/12 "$TEST_TMP/best_synth.log" "$TEST_TMP/ctrl_synth.log" "$TEST_TMP/synth.log" "$TEST_TMP/synth.res" "" 12
+	assert_eq "$(cat "$TEST_TMP/synth.res")" "drob_auto_general_tls_1 10 10/12" "synthesize выбирает лучшую drob_auto-стратегию"
+
+	# z2_apply_desired: удаляет невыбранные drob_auto_* и выставляет enabled
+	: > "$TEST_TMP/uci.log"
+	uci() { echo "$*" >> "$TEST_TMP/uci.log"; return 0; }
+	uci_sync_engine() { :; }
+	engine_restart() { return 0; }
+	z2_apply_desired "$(printf 'v7\ndrob_auto_general_tls_1\n')"
+	out="$(cat "$TEST_TMP/uci.log")"
+	assert_line_has "$out" "delete zapret2.drob_auto_general_tls_2" "apply_desired: удаляет невыбранный drob_auto"
+	assert_line_lacks "$out" "delete zapret2.drob_auto_general_tls_1" "apply_desired: сохраняет выбранный drob_auto"
+	assert_line_has "$out" "zapret2.v7.enabled=1" "apply_desired: включает v7"
+	assert_line_has "$out" "zapret2.drob_auto_general_tls_2.enabled=0" "apply_desired: выключает прочие"
+	assert_line_has "$out" "commit zapret2" "apply_desired: commit"
+}
+
+test_synthesis
+
 test_smart_autopick_flow() {
 	local out logf
 	rm -f "$TEST_TMP/desired" "$TEST_TMP/state" "$TEST_TMP/mode"
@@ -248,6 +335,24 @@ test_smart_autopick_flow() {
 	assert_line_lacks "$out" "V_circular" "smart flow: старый general заменён"
 	assert_line_lacks "$out" "Discord_fixed" "smart flow: старый discord заменён"
 	assert_line_lacks "$out" "Yt" "smart flow: старый youtube заменён"
+
+	# mode=all вызывает синтез и учитывает выбранную drob_auto-секцию.
+	rm -f "$TEST_TMP/desired" "$TEST_TMP/synth_args"
+	printf current > "$TEST_TMP/state"
+	smart_synthesize_profile() {
+		printf '%s\n' "$1" >> "$TEST_TMP/synth_args"
+		if [ "$1" = general_tls ]; then
+			printf 'drob_auto_general_tls_1 4 4/4\n' > "${11}"
+		else
+			printf '%s 0 0/0\n' "-" > "${11}"
+		fi
+		return 0
+	}
+	z2_smart_autopick all >> "$TEST_TMP/flow.out" 2>&1
+	out="$(cat "$TEST_TMP/desired" 2>/dev/null)"
+	assert_line_has "$out" "drob_auto_general_tls_1" "smart flow all: выбранная своя стратегия в композите"
+	assert_line_has "$(cat "$TEST_TMP/synth_args" 2>/dev/null)" "general_tls" "smart flow all: синтез вызван для general_tls"
+	assert_line_has "$(cat "$TEST_TMP/synth_args" 2>/dev/null)" "youtube_tls" "smart flow all: синтез вызван для youtube_tls"
 
 	# Если всё открывается без Zapret2 — конфиг не применяем.
 	rm -f "$TEST_TMP/desired"
