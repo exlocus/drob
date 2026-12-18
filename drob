@@ -4,7 +4,7 @@
 # Based on ideas and configuration formats of Zapret Manager (Apache-2.0)
 # and zapret/zapret2 by bol-van.
 
-DROB_VERSION="1.0.0"
+DROB_VERSION="1.1.0"
 DROB_REPO="exlocus/drob"
 DROB_TMP="/tmp/drob"
 DROB_BACKUP_DIR="/root/drob-backups"
@@ -26,6 +26,535 @@ Z2_REPO="alex0310/zapret2-openwrt"
 Z2_FALLBACK_TAG="v1.0.9-r1"
 FLOWSEAL_REPO="Flowseal/zapret-discord-youtube"
 DROB_Z2_CONFIG="${DROB_Z2_CONFIG:-/etc/config/zapret2}"
+
+DROB_FS2_DIR="${DROB_FS2_DIR:-$DROB_DATA_DIR/flowseal2}"
+DROB_FS2_OPT_DIR="${DROB_FS2_OPT_DIR:-/opt/zapret2}"
+DROB_FLOWSEAL2_ARCHIVE_URL="${DROB_FLOWSEAL2_ARCHIVE_URL:-https://github.com/$DROB_FLOWSEAL_REPO/archive/refs/heads/main.zip}"
+DROB_FS2_YTWS="${DROB_FS2_YTWS:-ws-disorder}"
+
+# Парсер .bat Flowseal 2.0 (adapted from Zapret Manager, Apache-2.0).
+# На вход получает строку запуска winws2, шаблоны/импорты и блоки --name,
+# на выходе — таблица блоков (TSV) с портами, протоколами, L7, списками,
+# blob-ами, lua-файлами и строками script.
+DROB_FS2_AWK='
+function tokenize(s,   i, n, c, cur, q) {
+	n = 0; cur = ""; q = ""
+	for (i = 1; i <= length(s); i++) {
+		c = substr(s, i, 1)
+		if (q != "") {
+			if (c == q) q = ""
+			else cur = cur c
+		} else if (c == "\"" || c == "\047") {
+			q = c
+		} else if (c == " " || c == "\t") {
+			if (cur != "") { tok[++n] = cur; cur = "" }
+		} else {
+			cur = cur c
+		}
+	}
+	if (cur != "") tok[++n] = cur
+	return n
+}
+
+function base(v,   x) {
+	x = v
+	sub(/^%[A-Za-z]+%/, "", x)
+	sub(/^.*[\\\/]/, "", x)
+	gsub(/"/, "", x)
+	return x
+}
+
+function role(v,   f) {
+	f = base(v)
+	if (f == "list-general.txt" || f == "list-general-user.txt") return "user"
+	if (f == "ipset-exclude.txt" || f == "ipset-exclude-user.txt") return "ip_exclude"
+	if (f == "list-exclude.txt" || f == "list-exclude-user.txt") return "user_exclude"
+	if (f == "list-google.txt" || f == "list-youtube.txt") return "youtube"
+	if (f == "list-discord.txt") return "discord"
+	return ""
+}
+
+function builtin(f,   x) {
+	x = f
+	sub(/\.bin$/, "", x)
+	if (x ~ /^(fake_default_tls|fake_default_http|fake_default_quic|cloned_tls)$/) return 1
+	if (x ~ /^0x[0-9A-Fa-f]+$/) return 1
+	return 0
+}
+
+function blobsec(alias,   bare, file, s) {
+	bare = alias
+	sub(/^blob_/, "", bare)
+	if (bare ~ /^ACTIVE_GAME/) file = (OVRG != "" ? OVRG : ((bare in BLFILE) ? BLFILE[bare] : ENVIRON["FS2_FAKE_GAME_DEF"]))
+	else if (bare ~ /^ACTIVE_DISCORD/) file = (OVRD != "" ? OVRD : ((bare in BLFILE) ? BLFILE[bare] : ENVIRON["FS2_FAKE_DISC_DEF"]))
+	else file = (bare in BLFILE) ? BLFILE[bare] : bare
+	if (builtin(file)) { sub(/\.bin$/, "", file); return file }
+	if (file !~ /\.bin$/) file = file ".bin"
+	BL[file] = 1
+	s = file
+	sub(/\.bin$/, "", s)
+	s = "blob_fs2_" s
+	gsub(/[^A-Za-z0-9_]/, "_", s)
+	return s
+}
+
+function rewrite(t,   out, pre, alias, key, val, sec) {
+	out = ""
+	while (match(t, /blob=[A-Za-z0-9_.]+/)) {
+		pre = substr(t, 1, RSTART - 1)
+		alias = substr(t, RSTART + 5, RLENGTH - 5)
+		sub(/\.bin$/, "", alias)
+		t = substr(t, RSTART + RLENGTH)
+		sec = blobsec(alias)
+		if (sec == "cloned_tls") out = out pre "blob=cloned_tls:fallback=fake_default_tls"
+		else out = out pre "blob=" sec
+	}
+	t = out t
+	out = ""
+	while (match(t, /(seqovl_pattern|pattern)=[A-Za-z0-9_.]+/)) {
+		pre = substr(t, 1, RSTART - 1)
+		val = substr(t, RSTART, RLENGTH)
+		t = substr(t, RSTART + RLENGTH)
+		key = val
+		sub(/=.*/, "", key)
+		alias = val
+		sub(/^.*=/, "", alias)
+		sub(/\.bin$/, "", alias)
+		if ((alias in BLFILE) || (alias in INLINE) || alias ~ /^(quic_|tls_|stun|ACTIVE_|blob_)/)
+			out = out pre key "=" blobsec(alias)
+		else
+			out = out pre key "=" alias
+	}
+	return out t
+}
+
+function ch2hex(s,   i, out) {
+	out = ""
+	for (i = 1; i <= length(s); i++) {
+		c = substr(s, i, 1)
+		if (c in HEX) out = out HEX[c]
+		else if (c == "\n") out = out "0a"
+		else return ""
+	}
+	return out
+}
+
+function expr2hex(ex,   inner, pos, arg, cnt, unit, out, i, n) {
+	if (ex ~ /^string\.rep\(/) {
+		inner = substr(ex, 12)
+		sub(/\)$/, "", inner)
+		pos = 0
+		for (i = length(inner); i > 0; i--) if (substr(inner, i, 1) == ",") { pos = i; break }
+		if (pos == 0) return ""
+		arg = substr(inner, 1, pos - 1)
+		cnt = substr(inner, pos + 1) + 0
+		gsub(/^[ \t]+|[ \t]+$/, "", arg)
+		if (arg ~ /^string\.char\([0-9]+\)$/) {
+			n = arg
+			gsub(/[^0-9]/, "", n)
+			unit = sprintf("%02x", n + 0)
+		} else if (arg ~ /^".*"$/) {
+			unit = ch2hex(substr(arg, 2, length(arg) - 2))
+		} else return ""
+	} else if (ex ~ /^".*"$/) {
+		unit = ch2hex(substr(ex, 2, length(ex) - 2))
+		cnt = 1
+	} else return ""
+	if (unit == "" || cnt <= 0 || cnt > 8192) return ""
+	out = ""
+	for (i = 0; i < cnt; i++) out = out unit
+	return out
+}
+
+function addord(map, list, n, v) {
+	if (v == "") return n
+	if (v in map) return n
+	map[v] = 1
+	list[++n] = v
+	return n
+}
+
+function expand(b, st,   k, t, nm) {
+	for (k = st; k <= cnt[b]; k++) {
+		t = tk[b, k]
+		if (t ~ /^--import=/) {
+			nm = substr(t, 10)
+			if ((nm in tpl) && !(nm in seen)) {
+				seen[nm] = 1
+				expand(tpl[nm], tploff[nm])
+				delete seen[nm]
+			}
+		}
+	}
+	for (k = st; k <= cnt[b]; k++) {
+		t = tk[b, k]
+		if (t !~ /^--/) continue
+		if (t ~ /^--(import|template|wf-tcp|wf-udp)=/) continue
+		emit[++ec] = t
+	}
+}
+
+function proc(t, si,   v, a, k, i, r, nm, val) {
+	if (t !~ /^--/) return
+	if (t ~ /^--name=/) { NAME = substr(t, 8); gsub(/"/, "", NAME); return }
+	if (t ~ /^--filter-tcp=/) {
+		v = substr(t, 14)
+		if (v ~ /GameFilter/) {
+			GAME = 1
+			if (GF == "all" || GF == "tcp") { PORT = GFT; PROTO["tcp"] = 1 }
+			else GAMEOFF = 1
+			return
+		}
+		PORT = v; PROTO["tcp"] = 1; return
+	}
+	if (t ~ /^--filter-udp=/) {
+		v = substr(t, 14)
+		if (v ~ /GameFilter/) {
+			GAME = 1
+			if (GF == "all" || GF == "udp") { if (PORT == "") PORT = GFU; PROTO["udp"] = 1 }
+			else GAMEOFF = 1
+			return
+		}
+		if (PORT == "") PORT = v
+		PROTO["udp"] = 1; return
+	}
+	if (t ~ /^--filter-l7=/) {
+		v = substr(t, 13); k = split(v, a, ",")
+		for (i = 1; i <= k; i++) nL7 = addord(L7M, L7L, nL7, a[i])
+		return
+	}
+	if (t ~ /^--payload=/) { PAY = substr(t, 11); SC[++nsc] = t; return }
+	if (t ~ /^--out-range=/ || t ~ /^--in-range=/) { SC[++nsc] = t; return }
+	if (t ~ /^--filter-l3=/) return
+	if (t ~ /^--hostlist-exclude-domains=/ || t ~ /^--hostlist-domains=/) {
+		SC[++nsc] = t
+		return
+	}
+	if (t ~ /^--hostlist-exclude=/) {
+		r = role(substr(t, 20))
+		if (r != "") nHX = addord(HXM, HXL, nHX, r)
+		return
+	}
+	if (t ~ /^--hostlist=/) {
+		r = role(substr(t, 12))
+		if (r != "") nHL = addord(HLM, HLL, nHL, r)
+		else print si "\tSKIP\tнезнакомый список хостов: " base(substr(t, 12))
+		return
+	}
+	if (t ~ /^--ipset-exclude=/) {
+		r = role(substr(t, 17))
+		if (r != "") nIPX = addord(IPXM, IPXL, nIPX, r)
+		return
+	}
+	if (t ~ /^--ipset=/) {
+		v = base(substr(t, 9))
+		if (v != "") print si "\tIPSET\t" v
+		return
+	}
+	if (t ~ /^--blob=/) {
+		v = substr(t, 8)
+		if (index(v, ":")) {
+			nm = v
+			sub(/:.*/, "", nm)
+			val = v
+			sub(/^[^:]*:/, "", val)
+			if (nm != "" && val != "") print si "\tINLBLOB\t" nm "\t" val
+		}
+		return
+	}
+	if (t ~ /^--lua-desync=/) {
+		v = substr(t, 14)
+		fn = v
+		sub(/:.*/, "", fn)
+		if (fn in LUAFN) print si "\tLUA\t" LUAFN[fn]
+	}
+	if (t ~ /^--lua-init=@/) {
+		v = base(substr(t, 13))
+		if (v == "") return
+		if (index(SKIPLUA, " " v " ")) return
+		print si "\tLUA\t" v
+		return
+	}
+	if (t ~ /^--lua-init=/) {
+		v = substr(t, 12)
+		if (v ~ /^[A-Za-z0-9_]+=/) {
+			nm = v
+			sub(/=.*/, "", nm)
+			ex = v
+			sub(/^[^=]*=/, "", ex)
+			hx = expr2hex(ex)
+			if (hx != "") {
+				if (nm != "") print si "\tINLBLOB\t" nm "\t0x" hx
+				return
+			}
+		}
+		if (v != "") print si "\tLUACODE\t" v
+		return
+	}
+	if (t ~ /^(--wf-tcp|--wf-udp)/) return
+	if (t ~ /^%/) return
+	SC[++nsc] = rewrite(t)
+}
+
+BEGIN {
+	GFT = ENVIRON["FS2_GF_TCP"]
+	GFU = ENVIRON["FS2_GF_UDP"]
+	GF = ENVIRON["FS2_GF"]
+	SKIPLUA = ENVIRON["FS2_LUASKIP"]
+	for (hc = 32; hc <= 126; hc++) HEX[sprintf("%c", hc)] = sprintf("%02x", hc)
+	OVRG = ENVIRON["FS2_OVRG"]
+	OVRD = ENVIRON["FS2_OVRD"]
+	lm = ENVIRON["FS2_LUAMAP"]
+	n = split(lm, la, "\n")
+	for (i = 1; i <= n; i++) {
+		if (la[i] == "") continue
+		split(la[i], lb, "|")
+		if (lb[1] != "" && lb[2] != "") LUAFN[lb[1]] = lb[2]
+	}
+	m = ENVIRON["FS2_BLMAP"]
+	if (m != "") {
+		while ((getline l < m) > 0) {
+			split(l, a, "\t")
+			if (a[1] != "") BLFILE[a[1]] = a[2]
+		}
+		close(m)
+	}
+}
+
+{
+	line = $0
+	gsub(/\r/, "", line)
+	sub(/[ \t]+$/, "", line)
+	if (line ~ /\^[ \t]*$/) {
+		pend = pend substr(line, 1, length(line) - 1) " "
+		next
+	}
+	line = pend line
+	pend = ""
+	if (line ~ /^[ \t]*$/) next
+
+	if (line ~ /--wf-tcp-out=/) {
+		v = line
+		sub(/.*--wf-tcp-out=/, "", v)
+		sub(/[ \t].*/, "", v)
+		if (index(v, "%GameFilterTCP%")) {
+			if (GF == "all" || GF == "tcp") sub(/%GameFilterTCP%/, GFT, v)
+			else sub(/,?%GameFilterTCP%/, "", v)
+		}
+		WFT = v
+	}
+	if (line ~ /--wf-udp-out=/) {
+		v = line
+		sub(/.*--wf-udp-out=/, "", v)
+		sub(/[ \t].*/, "", v)
+		if (index(v, "%GameFilterUDP%")) {
+			if (GF == "all" || GF == "udp") sub(/%GameFilterUDP%/, GFU, v)
+			else sub(/,?%GameFilterUDP%/, "", v)
+		}
+		WFU = v
+	}
+
+	l = tolower(line)
+	if (l ~ /^@?echo([ \t:=(]|\.|$)/) next
+	if (l ~ /^(chcp|cd|call|set|exit|start|title|color|cls|pause)([ \t]|$)/ && l !~ /--/) next
+	if (l ~ /^::/) next
+	if (l ~ /^rem([ \t]|$)/) next
+	all = all " " line
+}
+
+END {
+	if (pend != "") all = all " " pend
+	if (WFT != "") print "0\tWF\tTCP\t" WFT
+	if (WFU != "") print "0\tWF\tUDP\t" WFU
+
+	nt = tokenize(all)
+	nb = 1
+	cnt[1] = 0
+	for (i = 1; i <= nt; i++) {
+		if (tok[i] == "--new") { nb++; cnt[nb] = 0; continue }
+		tk[nb, ++cnt[nb]] = tok[i]
+	}
+	for (i = 1; i <= nb; i++) {
+		hn = 0; tn = ""
+		toff = 1
+		for (j = 1; j <= cnt[i]; j++) {
+			t = tk[i, j]
+			if (t ~ /^--name=/) hn = 1
+			if (t ~ /^--template=/) { tn = substr(t, 12); toff = j + 1 }
+		}
+		if (tn != "" && !hn) { tpl[tn] = i; tploff[tn] = toff; istpl[i] = 1 }
+		else if (hn) hasname[i] = 1
+	}
+
+	for (b = 1; b <= nb; b++) {
+		if (b in hasname) continue
+		for (k = 1; k <= cnt[b]; k++) {
+			t = tk[b, k]
+			if (t ~ /^--template=/) break
+			if (t ~ /^--blob=/) {
+				v = substr(t, 8)
+				if (index(v, ":")) {
+					nm = v; sub(/:.*/, "", nm)
+					val = v; sub(/^[^:]*:/, "", val)
+					if (nm != "" && val != "") print 0 "\tINLBLOB\t" nm "\t" val
+				}
+				continue
+			}
+			if (t ~ /^--lua-init=@/) {
+				v = base(substr(t, 13))
+				if (v != "" && !index(SKIPLUA, " " v " ")) print 0 "\tLUA\t" v
+				continue
+			}
+			if (t ~ /^--lua-init=/) {
+				v = substr(t, 12)
+				gsub(/"/, "", v)
+				if (v ~ /^[A-Za-z0-9_]+=/) {
+					nm = v; sub(/=.*/, "", nm)
+					ex = v; sub(/^[^=]*=/, "", ex)
+					hx = expr2hex(ex)
+					if (hx != "") { print 0 "\tINLBLOB\t" nm "\t0x" hx; continue }
+				}
+				if (v != "") print 0 "\tLUACODE\t" v
+				continue
+			}
+			if (t ~ /^--/ && t !~ /^--(wf-tcp|wf-udp|wf-icmp|wf-ip|template|import|ipcache)=/)
+				print 0 "\tNOTE\tобщий аргумент не переносится: " t
+		}
+	}
+
+	for (b = 1; b <= nb; b++) {
+		for (k = 1; k <= cnt[b]; k++) {
+			t = tk[b, k]
+			if (t ~ /^--blob=/) {
+				v = substr(t, 8)
+				if (index(v, ":")) { nm = v; sub(/:.*/, "", nm); if (nm != "") INLINE[nm] = 1 }
+			} else if (t ~ /^--lua-init=/ && t !~ /^--lua-init=@/) {
+				v = substr(t, 12)
+				gsub(/"/, "", v)
+				if (v ~ /^[A-Za-z0-9_]+=/) { nm = v; sub(/=.*/, "", nm); if (nm != "") INLINE[nm] = 1 }
+			}
+		}
+	}
+
+	si = 0
+	for (i = 1; i <= nb; i++) {
+		if (!(i in hasname)) continue
+		split("", PROTO); split("", L7M); split("", HLM); split("", HXM)
+		split("", IPXM); split("", SC); split("", BL); split("", seen)
+		split("", L7L); split("", HLL); split("", HXL); split("", IPXL)
+		NAME = ""; PORT = ""; PAY = ""; GAME = 0; GAMEOFF = 0
+		nsc = 0; ec = 0; nL7 = 0; nHL = 0; nHX = 0; nIPX = 0
+		si++
+		expand(i, 1)
+		for (j = 1; j <= ec; j++) proc(emit[j], si)
+		print si "\tNAME\t" NAME
+		if (GAME) print si "\tGAME\t1"
+		if (GAMEOFF) { print si "\tSKIP\tигровой фильтр выключен"; continue }
+		print si "\tPORT\t" (PORT == "" ? "443" : PORT)
+		if ("tcp" in PROTO) print si "\tPROTO\t" "tcp"
+		if ("udp" in PROTO) print si "\tPROTO\t" "udp"
+		if (nL7 == 0 && ("tcp" in PROTO) && PAY !~ /all/) {
+		nL7 = addord(L7M, L7L, nL7, "tls")
+		if (PAY ~ /http/) nL7 = addord(L7M, L7L, nL7, "http")
+	}
+		for (k = 1; k <= nL7; k++) print si "\tL7\t" L7L[k]
+		for (k = 1; k <= nHL; k++) print si "\tHL\t" HLL[k]
+		for (k = 1; k <= nHX; k++) print si "\tHX\t" HXL[k]
+		for (k = 1; k <= nIPX; k++) print si "\tIPX\t" IPXL[k]
+		for (k in BL) print si "\tBLOB\t" k
+		for (k = 1; k <= nsc; k++) print si "\tSC\t" SC[k]
+		print si "\tEND\t" nsc
+	}
+}
+'
+
+DROB_FS2_GEN_AWK='
+function slug(s,   r) {
+	r = s
+	gsub(/[^A-Za-z0-9_]/, "_", r)
+	gsub(/_+/, "_", r)
+	sub(/^_+/, "", r); sub(/_+$/, "", r)
+	if (r == "") r = "blk"
+	if (r ~ /^[0-9]/) r = "s" r
+	return r
+}
+function addcsv(cur, v,   n, a, i) {
+	if (v == "") return cur
+	n = split(cur, a, ",")
+	for (i = 1; i <= n; i++) if (a[i] == v) return cur
+	return cur == "" ? v : cur "," v
+}
+function clean(s) {
+	gsub(/\047/, "", s)
+	sub(/\\+$/, "", s)
+	gsub(/^[ \t]+|[ \t]+$/, "", s)
+	return s
+}
+BEGIN {
+	FS = "\t"
+	RL["user"] = "list_hosts_user"
+	RL["user_exclude"] = "list_hosts_user_exclude"
+	RL["youtube"] = "list_hosts_google"
+	RL["discord"] = "list_hosts_discord"
+	RL["ip_exclude"] = "list_zapret_ip_exclude"
+	maxi = 0
+}
+$1 == 0 {
+	if ($2 == "LUA" && $3 != "") lua[$3] = 1
+	next
+}
+{
+	i = $1 + 0
+	if (i > maxi) maxi = i
+	k = $2
+	if (k == "NAME") nm[i] = $3
+	else if (k == "PORT") port[i] = $3
+	else if (k == "PROTO") proto[i] = addcsv(proto[i], $3)
+	else if (k == "L7") l7[i] = addcsv(l7[i], $3)
+	else if (k == "HL") { r = RL[$3]; if (r != "") hl[i] = addcsv(hl[i], r) }
+	else if (k == "HX") { r = RL[$3]; if (r != "") hx[i] = addcsv(hx[i], r) }
+	else if (k == "IPX") { r = RL[$3]; if (r != "") ipx[i] = addcsv(ipx[i], r) }
+	else if (k == "BLOB") bl[i] = bl[i] " " $3
+	else if (k == "LUA") lua[$3] = 1
+	else if (k == "IPSET") ipset[i] = 1
+	else if (k == "GAME") game[i] = 1
+	else if (k == "SKIP") sk[i] = 1
+	else if (k == "SC") {
+		line = clean($3)
+		if (line != "") {
+			sc[i] = sc[i] line "\n"
+			if (index(line, "--lua-desync")) ds[i] = 1
+		}
+	}
+}
+END {
+	bt = OUTDIR "/blocks.tsv"; blt = OUTDIR "/blocks.blobs"; lut = OUTDIR "/blocks.luas"
+	printf "" > bt; printf "" > blt; printf "" > lut
+	used = 0
+	for (i = 1; i <= maxi; i++) {
+		if (!(i in nm)) continue
+		if (sk[i] || sc[i] == "" || !ds[i]) continue
+		if (ipset[i] && !(i in game)) continue
+		if (game[i]) continue
+		base = "fs2_" slug(nm[i]); sec = base; c = 0
+		while (sec in usedsec) { c++; sec = base "_" c }
+		usedsec[sec] = 1
+		used = 1
+		script = OUTDIR "/scripts/" sec ".txt"
+		printf "%s", sc[i] > script
+		close(script)
+		p = port[i]; if (p == "") p = "443"
+		pr = proto[i]; if (pr == "") pr = "tcp"
+		printf "%s|%s|%s|%s|%s|%s|%s|%s\n", sec, p, pr, l7[i], hl[i], hx[i], ipx[i], script > bt
+		n = split(bl[i], arr, " ")
+		for (j = 1; j <= n; j++) if (arr[j] != "") print arr[j] > blt
+	}
+	close(bt); close(blt)
+	for (f in lua) if (f != "") print f > lut
+	close(lut)
+	if (!used) exit 2
+}
+'
 
 # Наборы доменов для проверки стратегий (из Zapret Manager, Apache-2.0).
 DROB_TEST_SUITE_URL="https://raw.githubusercontent.com/hyperion-cs/dpi-checkers/refs/heads/main/ru/tcp-16-20/suite.v2.json"
@@ -223,13 +752,16 @@ drob $DROB_VERSION — менеджер Zapret и Zapret2 для OpenWrt
   drob remove <zapret|zapret2>        удалить движок и LuCI-пакет
   drob update [zapret|zapret2|all|drob] обновить движок или сам drob
   drob self-update                    обновить drob из выбранной ветки
-  drob refresh [strategies|tests|rkn|all] обновить каталоги, тесты и РКН
+  drob refresh [strategies|flowseal|tests|rkn|all] обновить каталоги, тесты и РКН
   drob start|stop|restart <engine>    управление службой
   drob enable|disable <engine>        автозапуск при загрузке роутера
   drob strategy list <engine>         список стратегий
   drob strategy current <engine>      текущая стратегия
   drob strategy set <engine> <name>   применить стратегию
   drob compose <engine> [names...]    собрать стратегию вручную (без имён — меню)
+  drob flowseal list                  профили Flowseal 2.0 для Zapret2
+  drob flowseal apply <профиль>       импортировать профиль Flowseal 2.0 в Zapret2
+  drob flowseal refresh               обновить каталог Flowseal 2.0 с GitHub
   drob test <engine> [general|youtube|discord|all] проверить текущую стратегию
   drob autopick <engine> [general|youtube|discord|all] [--synth] умный подбор
   drob lists show <engine>            списки доменов и IP
@@ -254,6 +786,7 @@ drob $DROB_VERSION — менеджер Zapret и Zapret2 для OpenWrt
 Опции: --yes (без вопросов), --quiet, --no-color, --no-pause.
 Переменные: DROB_NO_AUTO_REFRESH=1 (отключить автообновление в этом запуске),
 DROB_NO_SELF_UPDATE=1, DROB_NO_DATA_REFRESH=1, DROB_DATA_TTL, DROB_SELF_TTL.
+DROB_FS2_YTWS=ws-disorder|ws-disorder2|ws-fake|disabled (YouTube WS для Flowseal 2.0).
 EOF
 }
 
@@ -688,6 +1221,402 @@ data_refresh_discord_hosts() {
 	return 0
 }
 
+# ── Flowseal 2.0 (импорт .bat в стратегии Zapret2) ────────────────────────────
+fs2_profile_id() {
+	local n="$1" id
+	id="$(printf '%s' "$n" | sed 's/^general[[:space:]]*//; s/[()]//g; s/[^A-Za-z0-9_ -]/_/g; s/[[:space:]]\+/_/g; s/^_//; s/_$//' | tr 'A-Z' 'a-z')"
+	[ -n "$id" ] || id=general
+	printf '%s' "$id"
+}
+
+fs2_prepare_bat() {
+	local in="$1" out="$2" mode="${DROB_FS2_YTWS:-ws-disorder}" ysopts="" ysprof="" act=""
+	case "$mode" in
+		disabled) ysopts=""; ysprof="" ;;
+		ws-fake)
+			ysopts='--wf-tcp-empty=1 --ipcache-hostname=1 --lua-init=@"..\lua\wssize-retry.lua" --blob=gz:0x00000000'
+			act='--lua-desync=fake:blob=gz:tcp_seq=-10000:tcp_ack=-66000:ip_id=zero:repeats=5 --lua-desync=multidisorder:pos=1,midsld:ip_id=zero'
+			;;
+		ws-disorder2)
+			ysopts='--wf-tcp-empty=1 --ipcache-hostname=1 --lua-init=@"..\lua\wssize-retry.lua"'
+			act='--lua-desync=multidisorder:pos=1,sld+2,midsld+2,endhost-3:ip_id=zero'
+			;;
+		*)
+			ysopts='--wf-tcp-empty=1 --ipcache-hostname=1 --lua-init=@"..\lua\wssize-retry.lua"'
+			act='--lua-desync=multidisorder:pos=1,midsld-1:ip_id=zero'
+			;;
+	esac
+	if [ -n "$ysopts" ]; then
+		ysprof="--name=GooglevideoWS --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all --lua-desync=wssize_first_retry --lua-desync=wssize_fixer:wsize=1:scale=1 --payload=tls_client_hello $act --new"
+	fi
+	YSOPTS="$ysopts" YSPROF="$ysprof" awk '
+		function rep(s, p, v,   i) {
+			while ((i = index(s, p)) > 0) s = substr(s, 1, i - 1) v substr(s, i + length(p))
+			return s
+		}
+		{ print rep(rep($0, "%YoutubeWSOptions%", ENVIRON["YSOPTS"]), "%YoutubeWSProfile%", ENVIRON["YSPROF"]) }
+	' "$in" > "$out" 2>/dev/null
+}
+
+fs2_parse_bat() {
+	local in="$1" out="$2" dir="${3:-$DROB_FS2_DIR}" prep="$DROB_TMP/fs2pre.$$" bm rc
+	[ -f "$in" ] || return 1
+	mkdir -p "$DROB_TMP" || return 1
+	fs2_prepare_bat "$in" "$prep" || { rm -f "$prep"; return 1; }
+	bm="$dir/blobs.map"
+	[ -s "$bm" ] || bm=""
+	FS2_GF=disabled FS2_GF_TCP=1024-65535 FS2_GF_UDP=1024-65535 \
+	FS2_LUASKIP=' blobs.lua zapret-lib.lua zapret-antidpi.lua ' \
+	FS2_BLMAP="$bm" \
+	FS2_OVRG=quic_initial_4pda_to.bin FS2_OVRD=quic_initial_www_google_com.bin \
+	FS2_FAKE_GAME_DEF=quic_initial_4pda_to.bin FS2_FAKE_DISC_DEF=quic_initial_www_google_com.bin \
+	FS2_LUAMAP='quic_upgrade|quic-upgrade.lua
+wssize_compensate|wssize-compensate.lua
+wssize_first_retry|wssize-retry.lua
+wssize_retry|wssize-retry.lua' \
+	awk "$DROB_FS2_AWK" "$prep" > "$out" 2>/dev/null
+	rc=$?
+	rm -f "$prep"
+	return "$rc"
+}
+
+fs2_decode_inline_blob() {
+	local val="$1" out="$2" h esc
+	mkdir -p "${out%/*}" 2>/dev/null || return 1
+	case "$val" in
+		0x*|0X*)
+			h="${val#0[xX]}"
+			[ -n "$h" ] || return 1
+			case "$h" in *[!0-9A-Fa-f]*) return 1 ;; esac
+			[ $(( ${#h} % 2 )) -eq 0 ] || h="${h}0"
+			esc="$(printf '%s' "$h" | awk -v H='0123456789abcdef' '
+				{
+					for (i = 1; i < length($0); i += 2) {
+						a = index(H, tolower(substr($0, i, 1))) - 1
+						b = index(H, tolower(substr($0, i + 1, 1))) - 1
+						if (a < 0 || b < 0) exit 1
+						printf "\\%03o", a * 16 + b
+					}
+				}')" || return 1
+			[ -n "$esc" ] || return 1
+			printf '%b' "$esc" > "$out" 2>/dev/null || return 1
+			;;
+		*) printf '%s' "$val" > "$out" 2>/dev/null || return 1 ;;
+	esac
+	[ -s "$out" ]
+}
+
+fs2_generate() {
+	local tsv="$1" work="$2" tab failed=0 nm val
+	tab="$(printf '\t')"
+	mkdir -p "$work/scripts" "$work/inline" || return 1
+	awk -F '\t' '$2 == "INLBLOB" && $3 != "" && $4 != "" { print $3 "\t" $4 }' "$tsv" > "$work/inline.tsv" 2>/dev/null || : > "$work/inline.tsv"
+	while IFS="$tab" read -r nm val; do
+		[ -n "$nm" ] || continue
+		case "$nm" in */*|*..*) failed=1; continue ;; esac
+		fs2_decode_inline_blob "$val" "$work/inline/fs2_${nm%.bin}.bin" || failed=1
+	done < "$work/inline.tsv"
+	[ "$failed" = 0 ] || return 1
+	awk -v OUTDIR="$work" "$DROB_FS2_GEN_AWK" "$tsv" || return 1
+	[ -s "$work/blocks.tsv" ]
+}
+
+fs2_merge_list() {
+	local t="$1" s="$2" tmp line last
+	mkdir -p "${t%/*}" 2>/dev/null || return 1
+	[ -f "$t" ] || : > "$t" 2>/dev/null || return 1
+	[ -s "$s" ] || return 0
+	tmp="$t.fs2.$$"
+	cp -f "$t" "$tmp" || return 1
+	last="$(tail -c 1 "$tmp" 2>/dev/null)"
+	[ -z "$last" ] || printf '\n' >> "$tmp"
+	while IFS= read -r line; do
+		line="$(printf '%s' "$line" | tr -d '\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+		[ -n "$line" ] || continue
+		case "$line" in \#*) continue ;; esac
+		grep -qxF -- "$line" "$tmp" 2>/dev/null || printf '%s\n' "$line" >> "$tmp"
+	done < "$s"
+	mv -f "$tmp" "$t"
+}
+
+fs2_list_meta() {
+	case "$1" in
+		user) printf 'list_hosts_user|zapret_hosts_user.txt|list-general.txt' ;;
+		user_exclude) printf 'list_hosts_user_exclude|zapret_hosts_user_exclude.txt|list-exclude.txt' ;;
+		youtube) printf 'list_hosts_google|zapret-hosts-google.txt|list-google.txt' ;;
+		ip_exclude) printf 'list_zapret_ip_exclude|zapret-ip-exclude.txt|ipset-exclude.txt' ;;
+		discord) printf 'list_hosts_discord|zapret_hosts_discord.txt|' ;;
+	esac
+}
+
+fs2_list_profiles() {
+	local dir="$DROB_FS2_DIR" tab id name n f
+	tab="$(printf '\t')"
+	[ -s "$dir/profiles.txt" ] || return 1
+	while IFS="$tab" read -r id name; do
+		[ -n "$id" ] || continue
+		f="$dir/bat/$id.bat"
+		n=0
+		[ -f "$f" ] && n="$(grep -c -- '--name=' "$f" 2>/dev/null || true)"
+		printf '%s\t%s\t%s\n' "$id" "$name" "${n:-0}"
+	done < "$dir/profiles.txt"
+}
+
+data_refresh_flowseal2() {
+	local tmp="$DROB_TMP/fs2.$$" zip="$DROB_TMP/flowseal2.zip" stage
+	local base f name id orig n
+	mkdir -p "$DROB_TMP" "$DROB_DATA_DIR" "${DROB_FS2_DIR%/*}" || return 1
+	stage="$DROB_FS2_DIR.new.$$"
+	rm -rf "$tmp" "$zip" "$stage"
+	mkdir -p "$tmp" "$stage/bat" "$stage/lua" "$stage/bin" "$stage/lists" || return 1
+	if ! http_get "$DROB_FLOWSEAL2_ARCHIVE_URL" "$zip" 90 || [ ! -s "$zip" ]; then
+		rm -rf "$tmp" "$zip" "$stage"; return 1
+	fi
+	if ! unzip -tq "$zip" >/dev/null 2>&1 || ! unzip -oq "$zip" -d "$tmp" >/dev/null 2>&1; then
+		rm -rf "$tmp" "$zip" "$stage"; return 1
+	fi
+	base="$tmp/zapret-discord-youtube-main"
+	if [ ! -d "$base" ]; then
+		base=""
+		for f in "$tmp"/*; do [ -d "$f" ] && { base="$f"; break; }; done
+	fi
+	[ -n "$base" ] && [ -f "$base/general.bat" ] || { rm -rf "$tmp" "$zip" "$stage"; return 1; }
+	: > "$stage/profiles.txt" || { rm -rf "$tmp" "$zip" "$stage"; return 1; }
+	for f in "$base/general.bat" "$base"/general\ *.bat; do
+		[ -f "$f" ] || continue
+		name="$(basename "$f" .bat)"
+		id="$(fs2_profile_id "$name")"
+		orig="$id"; n=1
+		while [ -f "$stage/bat/$id.bat" ]; do n=$((n + 1)); id="${orig}_$n"; done
+		cp -f "$f" "$stage/bat/$id.bat" || { rm -rf "$tmp" "$zip" "$stage"; return 1; }
+		printf '%s\t%s\n' "$id" "$name" >> "$stage/profiles.txt"
+	done
+	[ -s "$stage/profiles.txt" ] || { rm -rf "$tmp" "$zip" "$stage"; return 1; }
+	for f in "$base"/lua/*.lua; do [ -f "$f" ] && cp -f "$f" "$stage/lua/"; done
+	for f in "$base"/bin/*.bin; do [ -f "$f" ] && cp -f "$f" "$stage/bin/"; done
+	for f in "$base"/lists/*.txt; do [ -f "$f" ] && cp -f "$f" "$stage/lists/"; done
+	if [ -s "$stage/lua/blobs.lua" ]; then
+		awk '
+			{
+				line = $0
+				sub(/\r/, "", line)
+				if (line !~ /=/ || line ~ /^[ \t]*--/) next
+				name = line; sub(/^[ \t]*/, "", name); sub(/[ \t]*=.*/, "", name)
+				if (name !~ /^[A-Za-z0-9_]+$/) next
+				file = line; sub(/^[^=]*=[ \t]*/, "", file); sub(/[ \t]*$/, "", file)
+				gsub(/"/, "", file); sub(/,$/, "", file)
+				if (file !~ /\.bin$/) next
+				print name "\t" file
+			}' "$stage/lua/blobs.lua" > "$stage/blobs.map" 2>/dev/null || : > "$stage/blobs.map"
+	else
+		: > "$stage/blobs.map"
+	fi
+	if ! fs2_parse_bat "$stage/bat/general.bat" "$tmp/check.tsv" "$stage" \
+		|| ! fs2_generate "$tmp/check.tsv" "$tmp/check"; then
+		rm -rf "$tmp" "$zip" "$stage"; return 1
+	fi
+	rm -rf "$DROB_FS2_DIR"
+	if ! mv "$stage" "$DROB_FS2_DIR"; then
+		rm -rf "$tmp" "$zip" "$stage"; return 1
+	fi
+	rm -rf "$tmp" "$zip"
+	return 0
+}
+
+fs2_ensure_lists() {
+	local dir="$1" opt="$2" role meta sec rest def src path
+	for role in user user_exclude youtube ip_exclude discord; do
+		meta="$(fs2_list_meta "$role")"
+		sec="${meta%%|*}"; rest="${meta#*|}"
+		def="${rest%%|*}"; src="${rest#*|}"
+		path="$(uci -q get "zapret2.$sec.path" 2>/dev/null)"
+		if ! uci -q get "zapret2.$sec" >/dev/null 2>&1; then
+			uci set "zapret2.$sec=list" || return 1
+			path="$opt/ipset/$def"
+			uci set "zapret2.$sec.path=$path" || return 1
+		fi
+		[ -n "$path" ] || path="$opt/ipset/$def"
+		mkdir -p "${path%/*}" 2>/dev/null || true
+		if [ -n "$src" ]; then
+			[ -s "$dir/lists/$src" ] || continue
+			fs2_merge_list "$path" "$dir/lists/$src" || return 1
+		else
+			[ -f "$path" ] || : > "$path" 2>/dev/null || return 1
+			if [ ! -s "$path" ] && [ -s "$DROB_DATA_DIR/zapret_hosts_discord.txt" ]; then
+				cp -f "$DROB_DATA_DIR/zapret_hosts_discord.txt" "$path" 2>/dev/null || true
+			fi
+			chmod 644 "$path" 2>/dev/null || true
+		fi
+	done
+	return 0
+}
+
+fs2_restore_failed() {
+	local backup="$1" work="$2" msg="$3"
+	cp -f "$backup" "$DROB_Z2_CONFIG" 2>/dev/null || true
+	rm -f /tmp/.uci/zapret2 2>/dev/null || true
+	uci_sync_engine 2>/dev/null || true
+	engine_restart >/dev/null 2>&1 || true
+	rm -rf "$work"
+	err "$msg"
+	return 1
+}
+
+fs2_apply_profile() {
+	local id="${1:-}" dir="$DROB_FS2_DIR" bat work backup cfg="$DROB_Z2_CONFIG"
+	local opt="${DROB_FS2_OPT_DIR:-/opt/zapret2}" tab nblocks rc=0
+	local bfile lfile src dst bsec lsec missing="" sfile sec port proto l7 hl hx ipx p x s pair t
+	tab="$(printf '\t')"
+	set_engine zapret2
+	[ -f "$cfg" ] || { err "Zapret2 не установлен"; return 1; }
+	id="$(printf '%s' "$id" | tr 'A-Z' 'a-z')"
+	[ -n "$id" ] || { err "не указан профиль Flowseal 2.0"; return 1; }
+	case "$id" in *[!a-z0-9_]*) err "некорректный профиль Flowseal: $id"; return 1 ;; esac
+	if [ ! -s "$dir/profiles.txt" ] || [ ! -f "$dir/bat/$id.bat" ]; then
+		info "Загружаем каталог Flowseal 2.0…"
+		data_refresh_flowseal2 >/dev/null 2>&1 || true
+	fi
+	bat="$dir/bat/$id.bat"
+	[ -f "$bat" ] || { err "профиль Flowseal 2.0 не найден: $id — выполните drob flowseal list или drob refresh strategies"; return 1; }
+	work="$DROB_TMP/fs2-apply.$$"
+	rm -rf "$work"; mkdir -p "$work/scripts" "$work/inline" || return 1
+	if ! fs2_parse_bat "$bat" "$work/parse.tsv" "$dir"; then
+		rm -rf "$work"; err "не удалось разобрать .bat Flowseal: $id"; return 1
+	fi
+	if ! fs2_generate "$work/parse.tsv" "$work"; then
+		rm -rf "$work"; err "в профиле Flowseal $id нет переносимых блоков"; return 1
+	fi
+	[ -s "$work/blocks.tsv" ] || { rm -rf "$work"; err "в профиле Flowseal $id нет переносимых блоков"; return 1; }
+	nblocks="$(wc -l < "$work/blocks.tsv" | tr -d ' ')"
+	backup="$DROB_DATA_DIR/zapret2.fs2.bak"
+	mkdir -p "$DROB_DATA_DIR" || { rm -rf "$work"; return 1; }
+	uci commit zapret2 2>/dev/null || true
+	rm -f /tmp/.uci/zapret2 2>/dev/null || true
+	cp -f "$cfg" "$backup" || { rm -rf "$work"; err "не удалось сохранить бэкап конфигурации"; return 1; }
+	sort -u "$work/blocks.blobs" > "$work/blobs.uniq" 2>/dev/null || : > "$work/blobs.uniq"
+	sort -u "$work/blocks.luas" > "$work/luas.uniq" 2>/dev/null || : > "$work/luas.uniq"
+	mkdir -p "$opt/files/fake" "$opt/lua/flowseal" "$opt/ipset" 2>/dev/null || true
+	while IFS= read -r bfile; do
+		[ -n "$bfile" ] || continue
+		case "$bfile" in */*|*..*) continue ;; esac
+		if [ -s "$work/inline/fs2_$bfile" ]; then src="$work/inline/fs2_$bfile"
+		elif [ -s "$dir/bin/$bfile" ]; then src="$dir/bin/$bfile"
+		elif [ -s "$opt/files/fake/$bfile" ]; then src="$opt/files/fake/$bfile"
+		else missing="$missing $bfile"; continue; fi
+		dst="$opt/files/fake/fs2_$bfile"
+		if ! cp -f "$src" "$dst" || ! chmod 644 "$dst" 2>/dev/null; then missing="$missing $bfile"; fi
+	done < "$work/blobs.uniq"
+	if [ -n "$missing" ]; then
+		rm -rf "$work"; err "не найдены fake-файлы Flowseal:$missing"; return 1
+	fi
+	while IFS= read -r lfile; do
+		[ -n "$lfile" ] || continue
+		case "$lfile" in */*|*..*) continue ;; esac
+		if [ -s "$dir/lua/$lfile" ]; then src="$dir/lua/$lfile"
+		elif [ -s "$opt/lua/$lfile" ]; then src="$opt/lua/$lfile"
+		else rm -rf "$work"; err "не найден lua-скрипт Flowseal: $lfile"; return 1; fi
+		if ! cp -f "$src" "$opt/lua/flowseal/$lfile" || ! chmod 644 "$opt/lua/flowseal/$lfile" 2>/dev/null; then
+			rm -rf "$work"; err "не удалось установить lua-скрипт $lfile"; return 1
+		fi
+	done < "$work/luas.uniq"
+	if ! (
+		set -e
+		for pair in $(uci show zapret2 2>/dev/null | sed -n 's/^zapret2\.\([^.=]*\)=\(strategy\|blob\|luascript\)$/\1:\2/p'); do
+			s="${pair%%:*}"; t="${pair#*:}"
+			case "$s" in fs2_*|blob_fs2_*|lua_fs2_*) uci -q delete "zapret2.$s" || true ;; esac
+		done
+		for s in $(uci show zapret2 2>/dev/null | sed -n 's/^zapret2\.\([^.=]*\)=strategy$/\1/p'); do
+			uci set "zapret2.$s.enabled=0"
+		done
+		fs2_ensure_lists "$dir" "$opt"
+		while IFS= read -r bfile; do
+			[ -n "$bfile" ] || continue
+			bsec="blob_fs2_$(printf '%s' "${bfile%.bin}" | sed 's/[^A-Za-z0-9_]/_/g')"
+			uci set "zapret2.$bsec=blob"
+			uci set "zapret2.$bsec.enabled=1"
+			uci set "zapret2.$bsec.path=$opt/files/fake/fs2_$bfile"
+		done < "$work/blobs.uniq"
+		while IFS= read -r lfile; do
+			[ -n "$lfile" ] || continue
+			lsec="lua_fs2_$(printf '%s' "${lfile%.lua}" | sed 's/[^A-Za-z0-9_]/_/g')"
+			uci set "zapret2.$lsec=luascript"
+			uci set "zapret2.$lsec.enabled=1"
+			uci set "zapret2.$lsec.path=$opt/lua/flowseal/$lfile"
+		done < "$work/luas.uniq"
+		while IFS='|' read -r sec port proto l7 hl hx ipx sfile; do
+			[ -n "$sec" ] || continue
+			case "$sec" in fs2_*) ;; *) continue ;; esac
+			uci set "zapret2.$sec=strategy"
+			uci set "zapret2.$sec.enabled=1"
+			uci set "zapret2.$sec.port=$port"
+			uci add_list "zapret2.$sec.filter_l3=ipv4"
+			for p in $(printf '%s' "$proto" | tr ',' ' '); do
+				[ -n "$p" ] && uci add_list "zapret2.$sec.protocol=$p"
+			done
+			for x in $(printf '%s' "$l7" | tr ',' ' '); do
+				[ -n "$x" ] && uci add_list "zapret2.$sec.filter_l7=$x"
+			done
+			for x in $(printf '%s' "$hl" | tr ',' ' '); do
+				[ -n "$x" ] && uci add_list "zapret2.$sec.hostlist=$x"
+			done
+			for x in $(printf '%s' "$hx" | tr ',' ' '); do
+				[ -n "$x" ] && uci add_list "zapret2.$sec.hostlist_exclude=$x"
+			done
+			for x in $(printf '%s' "$ipx" | tr ',' ' '); do
+				[ -n "$x" ] && uci add_list "zapret2.$sec.ipset_exclude=$x"
+			done
+			[ -f "$sfile" ] || exit 1
+			uci set "zapret2.$sec.script=$(cat "$sfile")"
+		done < "$work/blocks.tsv"
+		uci commit zapret2
+	); then
+		fs2_restore_failed "$backup" "$work" "не удалось собрать конфигурацию Zapret2 из профиля Flowseal $id"; return 1
+	fi
+	if ! sh -n "$cfg" >/dev/null 2>&1; then
+		fs2_restore_failed "$backup" "$work" "конфигурация Zapret2 не прошла проверку синтаксиса"; return 1
+	fi
+	if ! engine_restart; then
+		fs2_restore_failed "$backup" "$work" "Zapret2 не перезапустился с профилем Flowseal $id"; return 1
+	fi
+	printf '%s\n' "$id" > "$DROB_DATA_DIR/flowseal2.current" 2>/dev/null || true
+	rm -rf "$work"
+	rkn_z2_reapply >/dev/null 2>&1 || true
+	ok "Профиль Flowseal 2.0 «$id» применён ($nblocks блоков): $(engine_strategy_display zapret2)"
+	return 0
+}
+
+flowseal_list_cmd() {
+	local dir="$DROB_FS2_DIR" tab id name n
+	tab="$(printf '\t')"
+	if [ ! -s "$dir/profiles.txt" ]; then
+		info "Каталог Flowseal 2.0 ещё не загружен — загружаем…"
+		data_refresh_flowseal2 >/dev/null 2>&1 || true
+	fi
+	[ -s "$dir/profiles.txt" ] || { err "каталог Flowseal 2.0 не загружен — выполните drob refresh strategies"; return 1; }
+	heading "Профили Flowseal 2.0"
+	if [ -s "$DROB_DATA_DIR/flowseal2.current" ]; then
+		kv "Последний применённый" "$(cat "$DROB_DATA_DIR/flowseal2.current" 2>/dev/null)"
+	fi
+	while IFS="$tab" read -r id name n; do
+		[ -n "$id" ] || continue
+		printf '  %-24s %s · блоков в .bat: %s\n' "$id" "$name" "$n"
+	done <<EOF
+$(fs2_list_profiles 2>/dev/null)
+EOF
+	info "Применить: drob flowseal apply <профиль> · обновить: drob flowseal refresh"
+}
+
+flowseal_refresh_cmd() {
+	local dir="$DROB_FS2_DIR" n
+	if data_refresh_flowseal2; then
+		n="$(grep -c . "$dir/profiles.txt" 2>/dev/null || true)"
+		ok "Каталог Flowseal 2.0 обновлён: профилей ${n:-0}"
+		return 0
+	fi
+	err "не удалось обновить каталог Flowseal 2.0"
+	return 1
+}
+
 refresh_tests() {
 	local base="https://raw.githubusercontent.com/$DROB_REPO/main/data" name tmp ok=0 bad=""
 	mkdir -p "$DROB_DATA_DIR"
@@ -731,6 +1660,7 @@ refresh_strategies() {
 		if data_fetch_catalog "$key" "$url" "$prefix"; then ok=$((ok + 1)); else bad="$bad $key"; fi
 	done
 	if data_refresh_flowseal; then ok=$((ok + 1)); else bad="$bad flowseal"; fi
+	if data_refresh_flowseal2; then ok=$((ok + 1)); else bad="$bad flowseal2"; fi
 	if data_refresh_zapret2; then ok=$((ok + 1)); else bad="$bad zapret2"; fi
 	data_refresh_discord_hosts || bad="$bad discord-hosts"
 	if [ "$ok" -gt 0 ]; then
@@ -746,6 +1676,7 @@ refresh_all_data() {
 	local mode="${1:-all}" rc=0
 	case "$mode" in
 		strategies) refresh_strategies || rc=1 ;;
+		flowseal) data_refresh_flowseal2 || rc=1 ;;
 		tests) refresh_tests || rc=1 ;;
 		rkn) refresh_rkn || rc=1 ;;
 		all)
@@ -3299,6 +4230,15 @@ strategy_profile() {
 			return 0
 			;;
 	esac
+	case "$lc" in
+		*youtube*|*googlevideo*)
+			case "$proto $l7" in
+				*udp*|*quic*) printf 'youtube_quic' ;;
+				*) printf 'youtube_tls' ;;
+			esac
+			return 0
+			;;
+	esac
 	case "$l7" in
 		*dns*) printf 'dns'; return 0 ;;
 	esac
@@ -4922,6 +5862,49 @@ EOF
 	done
 }
 
+flowseal_menu() {
+	local tab c i id ids out name n
+	set_engine zapret2
+	engine_installed || { err "Zapret2 не установлен"; pause; return 1; }
+	tab="$(printf '\t')"
+	while :; do
+		screen_clear
+		printf '\n%bFlowseal 2.0 для Zapret2%b\n' "$BOLD" "$RST"
+		printf '%b%s%b\n' "$DIM" "-----------------------------------" "$RST"
+		if [ -s "$DROB_FS2_DIR/profiles.txt" ]; then
+			i=0; ids=""
+			out="$(fs2_list_profiles 2>/dev/null)"
+			while IFS="$tab" read -r id name n; do
+				[ -n "$id" ] || continue
+				i=$((i + 1)); ids="$ids $id"
+				printf '  %2d. %-24s %s (%s блоков)\n' "$i" "$id" "$name" "$n"
+			done <<EOF
+$out
+EOF
+		else
+			printf '  Каталог Flowseal 2.0 ещё не загружен.\n'
+		fi
+		printf '\n  r. Обновить каталог Flowseal 2.0\n  b. Назад\n\n  Выбор: '
+		read -r c
+		case "$c" in
+			b|B|и|И|'') return 0 ;;
+			r|R|к|К)
+				flowseal_refresh_cmd || true
+				pause
+				;;
+			*[!0-9]*|'') ;;
+			*)
+				id="$(printf '%s\n' $ids | sed -n "${c}p")"
+				if [ -z "$id" ]; then err "нет профиля с номером $c"; pause; continue; fi
+				if confirm "Применить профиль Flowseal «$id»? Текущие стратегии Zapret2 будут отключены"; then
+					fs2_apply_profile "$id" || true
+					pause
+				fi
+				;;
+		esac
+	done
+}
+
 menu_engine() {
 	local e="$1" c
 	set_engine "$e"
@@ -4949,6 +5932,9 @@ menu_engine() {
   8. Настройки
   9. Резервные копии
   c. Собрать стратегию из встроенных
+EOF
+		[ "$e" = zapret2 ] && printf '  f. Flowseal 2.0 (профили)\n'
+		cat <<'EOF'
   d. Диагностика
   b. Назад
 EOF
@@ -4986,6 +5972,7 @@ EOF
 			8) settings_menu "$e" ;;
 			9) menu_backups "$e" ;;
 			c|C|с|С) compose_menu "$e" ;;
+			f|F|а|А) if [ "$e" = zapret2 ]; then flowseal_menu; else err "Flowseal 2.0 доступен только для Zapret2"; pause; fi ;;
 			d|D|в|В) engine_diag "$e"; pause ;;
 			b|B|и|И|'') return 0 ;;
 		esac
@@ -5051,7 +6038,7 @@ main() {
 	init_env
 	local cmd="$1"; shift
 	case "$cmd" in
-		install|strategy|test|autopick|compose|lists) auto_maintenance ;;
+		install|strategy|test|autopick|compose|lists|flowseal) auto_maintenance ;;
 	esac
 	case "$cmd" in
 		status) cmd_status "$@" ;;
@@ -5068,7 +6055,20 @@ main() {
 		self-update) self_update_apply 1 ;;
 		refresh)
 			local mode="${1:-all}"
-			case "$mode" in strategies|tests|rkn|all) refresh_all_data "$mode" ;; *) die "refresh [strategies|tests|rkn|all]" ;; esac
+			case "$mode" in strategies|flowseal|tests|rkn|all) refresh_all_data "$mode" ;; *) die "refresh [strategies|flowseal|tests|rkn|all]" ;; esac
+			;;
+		flowseal)
+			local fsub="${1:-}"; shift || true
+			case "$fsub" in
+				list) flowseal_list_cmd ;;
+				refresh) flowseal_refresh_cmd ;;
+				apply) [ $# -ge 1 ] || die "укажите профиль: drob flowseal apply <id>"; fs2_apply_profile "$1" ;;
+				menu) flowseal_menu ;;
+				"")
+					if [ -t 0 ] && [ -t 1 ]; then flowseal_menu; else flowseal_list_cmd; fi
+					;;
+				*) die "flowseal list|apply <профиль>|refresh" ;;
+			esac
 			;;
 		compose)
 			[ $# -ge 1 ] || die "укажите движок: drob compose <zapret|zapret2> [стратегии...]"

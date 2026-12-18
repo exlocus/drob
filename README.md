@@ -12,6 +12,7 @@
   - статус, версия, наличие обновления;
   - запуск, остановка, перезапуск, автозапуск;
   - выбор готовой стратегии и **ручная сборка** стратегии из встроенных/загруженных;
+  - **импорт профилей Flowseal 2.0** (`.bat`) в родные strategy-секции Zapret2;
   - **раздельные проверка и автоподбор** для групп `general`, `youtube`, `discord` или всех сразу;
   - **списки РКН** (`zapret4rocket`, ~125 тыс. доменов) с включением/выключением режима;
   - **обновляемые каталоги стратегий и тестовые списки** с GitHub без обновления скрипта;
@@ -72,7 +73,7 @@ drob self-update              # проверить и обновить сейч�
 ## Обновляемые каталоги, тесты и РКН
 
 Данные кэшируются в `/root/drob-data` (можно изменить через `DROB_DATA_DIR`),
-настройки — в `/root/drob-data/settings`. Команда `drob refresh [strategies|tests|rkn|all]`
+настройки — в `/root/drob-data/settings`. Команда `drob refresh [strategies|flowseal|tests|rkn|all]`
 обновляет всё вручную; по умолчанию раз в сутки (`DROB_DATA_TTL=86400`) каталоги
 и тестовые списки обновляются автоматически. Автообновление данных отключается
 через `drob settings auto-data off` или `DROB_NO_AUTO_REFRESH=1` / `DROB_NO_DATA_REFRESH=1`.
@@ -83,6 +84,10 @@ drob self-update              # проверить и обновить сейч�
   [StressOzz/Zapret-Manager](https://github.com/StressOzz/Zapret-Manager) и
   `general*.bat` из [Flowseal/zapret-discord-youtube](https://github.com/Flowseal/zapret-discord-youtube)
   (конвертируются в формат Zapret v1, fake-файлы подставляются из `bin/`);
+- **Flowseal 2.0 (Zapret2)**: архив `Flowseal/zapret-discord-youtube` (`main.zip`):
+  профили `general*.bat` (general, ALT, ALT2…ALT14, EXP, FAKE TLS AUTO, SIMPLE FAKE),
+  `lua/*.lua`, `bin/*.bin`, `lists/*.txt` и карта `blobs.lua`; кэш —
+  `/root/drob-data/flowseal2`;
 - **конфигурация Zapret2**: `files/Zapret2/zapret2` из Zapret Manager; при обновлении
   новые стратегии, blob- и list-секции добавляются с `enabled '0'`, одноимённые
   стратегии обновляются, а локальные `main`, `enabled`, пользовательские и
@@ -105,7 +110,10 @@ drob install <zapret|zapret2>       установить движок + LuCI-п�
 drob remove <zapret|zapret2>        удалить движок + LuCI-пакет
 drob update [zapret|zapret2|all|drob] обновить движок или сам drob
 drob self-update                    обновить drob из выбранной ветки
-drob refresh [strategies|tests|rkn|all] обновить каталоги, тесты и РКН
+drob refresh [strategies|flowseal|tests|rkn|all] обновить каталоги, тесты и РКН
+drob flowseal list                  список профилей Flowseal 2.0
+drob flowseal apply <профиль>       импорт профиля Flowseal 2.0 в Zapret2
+drob flowseal refresh               обновить каталог Flowseal 2.0
 drob start|stop|restart <engine>    управление службой
 drob enable|disable <engine>        автозапуск
 drob strategy list <engine>         список стратегий
@@ -148,6 +156,46 @@ drob version | help
   `Yv*`; Discord — `Dv*` (автоматически добавляется voice-блок); googlevideo —
   `gVideo*`. Части разделяются `--new` и маркерами `#имя`, порты Discord
   выставляются автоматически. Без аргументов открывается пошаговое меню.
+
+## Flowseal 2.0 в Zapret2
+
+`drob` разбирает `.bat`-профили [Flowseal/zapret-discord-youtube](https://github.com/Flowseal/zapret-discord-youtube)
+(формат Zapret2 / `winws2.exe`) и импортирует выбранный профиль в родные секции
+`/etc/config/zapret2`:
+
+```sh
+drob flowseal list              # general, alt, alt2, exp, simple_fake, ...
+drob flowseal apply general     # применить профиль
+drob flowseal apply exp         # переключить профиль (старые fs2_* секции заменяются)
+drob flowseal refresh           # обновить каталог Flowseal 2.0 с GitHub
+```
+
+Что делает импорт:
+
+- разбирает строку запуска `winws2.exe`, шаблоны/импорты `--template`/`--import`,
+  блоки `--name`, `--filter-*`, `--hostlist*`, `--blob`, `--lua-init`, `--lua-desync`;
+- создаёт strategy-секции `fs2_*` (например `fs2_Domain_TLS`, `fs2_Youtube`,
+  `fs2_Discord_Voice`, `fs2_Discord_Media`, `fs2_Domain_Quic`,
+  `fs2_GooglevideoWS`), отключает остальные стратегии Zapret2 и перезапускает службу;
+- копирует нужные fake-файлы в `/opt/zapret2/files/fake/fs2_*.bin`, Lua-скрипты —
+  в `/opt/zapret2/lua/flowseal/`, добавляет секции `blob_fs2_*` и `lua_fs2_*`;
+- дополняет стандартные списки (`list_hosts_user`, `list_hosts_user_exclude`,
+  `list_hosts_google`, `list_zapret_ip_exclude`, `list_hosts_discord`) данными
+  Flowseal (`lists/list-general.txt`, `list-exclude.txt`, `list-google.txt`,
+  `ipset-exclude.txt`), не удаляя уже добавленные пользователем записи;
+- сохраняет доменные условия `--hostlist-domains` / `--hostlist-exclude-domains`
+  прямо в `script` (их поддерживает `nfqws2`);
+- при активном режиме РКН повторно применяет `list_hosts_rkn` к общим стратегиям;
+- при ошибке разбора, проверки `sh -n` или запуска службы возвращает прежний
+  `/etc/config/zapret2` из резервной копии (`/root/drob-data/zapret2.fs2.bak`).
+
+Настройки Flowseal по умолчанию: игровой фильтр `GameFilter` выключен (его блоки
+пропускаются), YouTube WS включён в режиме `ws-disorder` (блок
+`fs2_GooglevideoWS`, Lua `wssize-retry.lua`). Режим можно переопределить переменной
+`DROB_FS2_YTWS=ws-disorder|ws-disorder2|ws-fake|disabled` перед `flowseal apply`.
+IP-only блоки (`IP TLS`/`IP Quic` из `ipset-all.txt`) на роутер не переносятся,
+как и в Zapret Manager. Каталог Flowseal 2.0 обновляется вместе с
+`drob refresh strategies` / `drob refresh all` и автоматическим обновлением данных.
 
 ## Проверка и автоподбор стратегий
 
@@ -245,7 +293,7 @@ Zapret и Zapret2 взаимоисключающие: `drob` не даст ус�
 - В QEMU с user-mode NAT невозможно проверить реальное прохождение DPI-обхода; в VM проверяются установка, запуск `nfqws`/`nfqws2`, nftables-правила, применение стратегий, списки, бэкапы и удаление.
 - HTTP-проверка не выявляет эффект UDP/QUIC- и игровых стратегий; их включённость сохраняется, а собственные стратегии — производные от встроенных шаблонов, не синтез нового Lua-кода.
 - Гарантии 100% обхода нет: умный подбор максимизирует число открытых доменов относительно контроля среди доступных шаблонов и производных от них вариантов.
-- Полный импорт новых `.bat`-профилей Flowseal 2.0 в формат Zapret2 в эту версию не входит; каталог Zapret2 обновляется из Zapret Manager, а Flowseal используется для Zapret v1 (и fake-файлов).
+- Импорт Flowseal 2.0 переносит блоки `general*.bat` для Zapret2 без игрового фильтра (`GameFilter`) и без IP-only блоков `ipset-all.txt`; это соответствует настройкам Flowseal по умолчанию и поведению Zapret Manager. Windows-бинарники `.bat` не используются — только их аргументы и Lua/fake-ресурсы.
 - Настройки Zapret/Zapret2 хранятся в штатных UCI-конфигах `/etc/config/zapret` и `/etc/config/zapret2`, поэтому изменения из `drob` и LuCI-страниц совместимы.
 
 ## Лицензия и благодарности
