@@ -1,0 +1,12 @@
+discord.com|https://discord.com/
+discord.gg|https://discord.gg/
+discord.media|https://discord.media/
+discord.co|https://discord.co/
+discord.dev|https://discord.dev/
+discord.new|https://discord.new/
+discord.store|https://discord.store/
+discordapp.com|https://discordapp.com/
+cdn.discordapp.com|https://cdn.discordapp.com/
+media.discordapp.net|https://media.discordapp.net/
+status.discord.com|https://status.discord.com/
+updates.discord.com|https://updates.discord.com/

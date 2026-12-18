@@ -439,7 +439,7 @@ test_smart_autopick_flow() {
 		fi
 		return 0
 	}
-	z2_smart_autopick all >> "$TEST_TMP/flow.out" 2>&1
+	z2_smart_autopick all 1 >> "$TEST_TMP/flow.out" 2>&1
 	out="$(cat "$TEST_TMP/desired" 2>/dev/null)"
 	assert_line_has "$out" "drob_auto_general_tls_1" "smart flow all: выбранная своя стратегия в композите"
 	assert_line_has "$(cat "$TEST_TMP/synth_args" 2>/dev/null)" "general_tls" "smart flow all: синтез вызван для general_tls"

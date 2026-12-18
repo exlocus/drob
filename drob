@@ -8,6 +8,17 @@ DROB_VERSION="1.0.0"
 DROB_REPO="exlocus/drob"
 DROB_TMP="/tmp/drob"
 DROB_BACKUP_DIR="/root/drob-backups"
+DROB_DATA_DIR="${DROB_DATA_DIR:-/root/drob-data}"
+DROB_SETTINGS_FILE="${DROB_SETTINGS_FILE:-$DROB_DATA_DIR/settings}"
+DROB_DATA_TTL="${DROB_DATA_TTL:-86400}"
+DROB_SELF_TTL="${DROB_SELF_TTL:-86400}"
+DROB_ZM_REPO="StressOzz/Zapret-Manager"
+DROB_ZM_RAW="https://raw.githubusercontent.com/$DROB_ZM_REPO/refs/heads/main"
+DROB_FLOWSEAL_REPO="Flowseal/zapret-discord-youtube"
+DROB_FLOWSEAL_RAW="https://raw.githubusercontent.com/$DROB_FLOWSEAL_REPO/main"
+DROB_RKN_URL="https://raw.githubusercontent.com/IndeecFOX/zapret4rocket/refs/heads/master/extra_strats/TCP/RKN/List.txt"
+Z1_PORTS_UDP="88,1024-2407,2409-4499,4502-19293,19345-49999,50101-65535"
+Z1_PORTS_TCP="2099,2802,2302,2502,3478-3480,3724,6000-8000,8085,8090,8100,8903,8904,25565,27015-27030,27036-27037,35500-35600,50001,60442"
 DROB_LOG="$DROB_TMP/drob.log"
 Z1_REPO="remittor/zapret-openwrt"
 Z1_FALLBACK_TAG="v72.20260307"
@@ -340,6 +351,561 @@ fetch() {
 	fi
 }
 
+http_get() {
+	local url="$1" out="$2" to="${3:-30}"
+	: > "$out" 2>/dev/null || return 1
+	if command -v curl >/dev/null 2>&1; then
+		curl -fsSL --connect-timeout 6 --max-time "$to" -A "drob/$DROB_VERSION" -o "$out" "$url" >/dev/null 2>&1
+	elif command -v wget >/dev/null 2>&1; then
+		wget -q -T "$to" -U "drob/$DROB_VERSION" -O "$out" "$url" >/dev/null 2>&1
+	else
+		return 1
+	fi
+}
+
+data_catalog_body() {
+	local file="$1" name="$2"
+	[ -f "$file" ] && [ -n "$name" ] || return 0
+	awk -v want="#$name" '$0 == want { f = 1; next } /^#/ && f { exit } f { print }' "$file"
+}
+
+parse_flowseal_dir() {
+	local base="$1" out="$2" F NAME ID MATCH
+	[ -d "$base" ] || return 1
+	: > "$out"
+	find "$base" -type f -name 'general*.bat' ! -name 'general (ALT5).bat' | while IFS= read -r F; do
+		MATCH="$(grep -E '^--filter-udp=19294-19344,50000-50100|^--filter-tcp=%GameFilterTCP%|^--filter-udp=%GameFilterUDP%|^--filter-tcp=2053,2083,2087,2096,8443|^--filter-tcp=443 --hostlist="%LISTS%list-google.txt"|^--filter-tcp=80,443 --hostlist="%LISTS%list-general.txt"' "$F")"
+		[ -z "$MATCH" ] && continue
+		NAME="$(basename "$F" .bat)"
+		ID="$(printf '%s' "$NAME" | sed 's/^general//; s/[^A-Za-z0-9][^A-Za-z0-9]*/_/g; s/^_//; s/_$//')"
+		[ -n "$ID" ] || ID="general"
+		{
+			printf '#Flowseal_%s\n' "$ID"
+			printf '%s\n' "$MATCH" | sed 's/--/\n--/g' | sed '/^$/d' | sed 's/[[:space:]]*$//'
+			printf '\n'
+		} >> "$out"
+	done
+	sed -i '/--hostlist="%LISTS%list-general.txt"/d' "$out"
+	sed -i '/--ipset="%LISTS%ipset-all.txt"/d' "$out"
+	sed -i '/--hostlist="%LISTS%list-general-user.txt"/d' "$out"
+	sed -i '/--ipset-exclude="%LISTS%ipset-exclude.txt"/d' "$out"
+	sed -i '/--ipset-exclude="%LISTS%ipset-exclude-user.txt"/d' "$out"
+	sed -i '/--hostlist-exclude="%LISTS%list-exclude-user.txt"/d' "$out"
+	sed -i 's|"%LISTS%list-exclude.txt"|/opt/zapret/ipset/zapret-hosts-user-exclude.txt|g' "$out"
+	sed -i 's|"%LISTS%list-google.txt"|/opt/zapret/ipset/zapret-hosts-google.txt|g' "$out"
+	sed -i 's/--new[[:space:]]\^/--new/g' "$out"
+	sed -i 's|"%BIN%ACTIVE_DISCORD_UDP.bin"|/opt/zapret/files/fake/quic_initial_steamcommunity_com.bin|g' "$out"
+	sed -i 's|"%BIN%ACTIVE_GAME_UDP.bin"|/opt/zapret/files/fake/quic_initial_4pda_to.bin|g' "$out"
+	sed -i 's|"%BIN%\([A-Za-z0-9_.-]*\.bin\)"|/opt/zapret/files/fake/\1|g; s|%BIN%\([A-Za-z0-9_.-]*\.bin\)|/opt/zapret/files/fake/\1|g' "$out"
+	sed -i 's|\^!|/opt/zapret/files/fake/tls_clienthello_www_google_com.bin|g' "$out"
+	sed -i "s|%GameFilterTCP%|$Z1_PORTS_TCP|g" "$out"
+	sed -i "s|%GameFilterUDP%|$Z1_PORTS_UDP|g" "$out"
+	sed -i 's/[[:space:]]\+$//' "$out"
+	sed -i '/^[[:space:]]*$/d' "$out"
+	sed -i '/^--new$/ { N; /^--new\n$/d; }' "$out"
+	grep -q '^#' "$out" 2>/dev/null
+}
+
+z2_merge_configs() {
+	local up="$1" loc="$2" out="$3"
+	[ -s "$up" ] || return 1
+	[ -f "$loc" ] || return 1
+	awk -v up="$up" -v loc="$loc" '
+		function parse_hdr(line,   a, q, n) {
+			q = sprintf("%c", 39)
+			n = split(line, a, q)
+			if (n >= 2) {
+				H_KIND = a[1]
+				sub(/^config[ \t]+/, "", H_KIND)
+				sub(/[ \t]+$/, "", H_KIND)
+				H_NAME = a[2]
+			} else {
+				n = split(line, a, /[ \t]+/)
+				H_KIND = a[2]
+				H_NAME = (n >= 3 ? a[3] : "")
+			}
+		}
+		function print_up(key, en,   arr, n, i, done) {
+			n = split(upblock[key], arr, "\n")
+			if (n > 0 && arr[n] == "") n--
+			if (n < 1) return
+			print arr[1]
+			if (en != "") {
+				printf "\toption enabled %c%s%c\n", q, en, q
+			}
+			for (i = 2; i <= n; i++) {
+				if (en != "" && arr[i] ~ /^[ \t]*option enabled /) continue
+				print arr[i]
+			}
+			print ""
+		}
+		BEGIN {
+			q = sprintf("%c", 39)
+			nup = 0
+			while ((getline line < up) > 0) {
+				if (line ~ /^config /) {
+					if (curkey != "") upblock[curkey] = block
+					parse_hdr(line)
+					curkey = H_KIND SUBSEP H_NAME
+					upkind[curkey] = H_KIND
+					upname[curkey] = H_NAME
+					if (!(curkey in upseen)) { upseen[curkey] = 1; order[++nup] = curkey }
+					block = line "\n"
+				} else if (curkey != "") {
+					block = block line "\n"
+				}
+			}
+			if (curkey != "") upblock[curkey] = block
+			close(up)
+
+			nloc = 0
+			curkind = ""; curname = ""
+			while ((getline line < loc) > 0) {
+				locline[++nloc] = line
+				if (line ~ /^config /) {
+					parse_hdr(line)
+					curkind = H_KIND; curname = H_NAME
+					lkey = curkind SUBSEP curname
+				} else if (curkind == "strategy" && line ~ /^[ \t]*option enabled /) {
+					v = line
+					sub(/^[ \t]*option enabled[ \t]*/, "", v)
+					gsub(/[\047"]/, "", v)
+					gsub(/[ \t]/, "", v)
+					locen[lkey] = v
+				}
+			}
+			close(loc)
+
+			skip = 0
+			curkind = ""
+			for (i = 1; i <= nloc; i++) {
+				line = locline[i]
+				if (line ~ /^config /) {
+					parse_hdr(line)
+					curkind = H_KIND
+					lkey = curkind SUBSEP H_NAME
+					if (curkind == "strategy" && (lkey in upblock)) {
+						en = (lkey in locen) ? locen[lkey] : "0"
+						print_up(lkey, en)
+						printed[lkey] = 1
+						skip = 1
+						continue
+					}
+					skip = 0
+					print line
+					continue
+				}
+				if (skip) continue
+				print line
+			}
+			for (i = 1; i <= nup; i++) {
+				key = order[i]
+				if (key in printed) continue
+				kind = upkind[key]
+				if (kind == "zapret2") continue
+				if (kind == "strategy") print_up(key, "0")
+				else {
+					printf "\n%s", upblock[key]
+				}
+			}
+			exit 0
+		}
+	' > "$out"
+	[ -s "$out" ]
+}
+
+data_valid_catalog() {
+	local file="$1" prefix="$2"
+	[ -s "$file" ] || return 1
+	grep -q "^#${prefix}" "$file" 2>/dev/null || return 1
+	grep -q '^--' "$file" 2>/dev/null || return 1
+	grep -q '^--dpi-desync\|^--lua-desync' "$file" 2>/dev/null || return 1
+	! grep -q "'" "$file" 2>/dev/null || return 1
+	! grep -qiE '<!doctype|<html' "$file" 2>/dev/null
+}
+
+data_fetch_catalog() {
+	local key="$1" url="$2" prefix="$3" tmp="$DROB_DATA_DIR/.$key.$$" clean="$DROB_DATA_DIR/.$key.clean.$$"
+	mkdir -p "$DROB_DATA_DIR" || return 1
+	http_get "$url" "$tmp" 30 || { rm -f "$tmp"; return 1; }
+	tr -d '\r' < "$tmp" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//; /^$/d' > "$clean" 2>/dev/null || { rm -f "$tmp" "$clean"; return 1; }
+	rm -f "$tmp"
+	if ! data_valid_catalog "$clean" "$prefix"; then
+		rm -f "$clean"
+		return 1
+	fi
+	mv -f "$clean" "$DROB_DATA_DIR/$key"
+	return 0
+}
+
+data_fake_ensure() {
+	local name="$1" dest="$2" cache="$DROB_DATA_DIR/fakes/$name" tmp="$DROB_TMP/fake.$$" url
+	[ -s "$dest" ] && return 0
+	mkdir -p "${dest%/*}" "$DROB_DATA_DIR/fakes" "$DROB_TMP" 2>/dev/null || true
+	if [ -s "$cache" ]; then
+		cp -f "$cache" "$dest" && chmod 644 "$dest" 2>/dev/null; return 0
+	fi
+	for url in \
+		"$DROB_FLOWSEAL_RAW/bin/$name" \
+		"https://raw.githubusercontent.com/bol-van/zapret/master/files/fake/$name" \
+		"https://raw.githubusercontent.com/bol-van/zapret2/master/files/fake/$name" \
+		"$DROB_ZM_RAW/files/$name"; do
+		[ -n "$url" ] || continue
+		if http_get "$url" "$tmp" 25 && [ -s "$tmp" ] && ! head -c 256 "$tmp" 2>/dev/null | grep -qiE '<!doctype|<html'; then
+			cp -f "$tmp" "$cache" 2>/dev/null || true
+			cp -f "$tmp" "$dest" && chmod 644 "$dest" 2>/dev/null
+			rm -f "$tmp"
+			return 0
+		fi
+		rm -f "$tmp"
+	done
+	return 1
+}
+
+data_z2_ensure_fakes() {
+	local cfg="${1:-$DROB_Z2_CONFIG}" n=0 miss=0 p name
+	[ -f "$cfg" ] || return 0
+	while IFS= read -r p; do
+		[ -n "$p" ] || continue
+		name="${p##*/}"
+		[ -n "$name" ] || continue
+		if [ ! -s "$p" ]; then
+			n=$((n + 1))
+			data_fake_ensure "$name" "$p" || miss=$((miss + 1))
+		fi
+	done <<EOF
+$(sed -n "s/^[[:space:]]*option path '\(\/opt\/zapret2\/files\/fake\/[^']*\.bin\)'.*/\1/p" "$cfg" 2>/dev/null | sort -u)
+EOF
+	[ "$n" -gt 0 ] && info "Fake-файлы Zapret2: проверено $n, не скачано $miss"
+	return 0
+}
+
+data_z1_ensure_fakes() {
+	local file="$1" p name miss=0
+	[ -f "$file" ] || return 0
+	while IFS= read -r p; do
+		[ -n "$p" ] || continue
+		name="${p##*/}"
+		[ -s "$p" ] || data_fake_ensure "$name" "$p" || miss=$((miss + 1))
+	done <<EOF
+$(grep -oE '/opt/zapret/files/fake/[A-Za-z0-9_.-]+\.bin' "$file" 2>/dev/null | sort -u)
+EOF
+	[ "$miss" -gt 0 ] && warn "Не скачано fake-файлов Zapret: $miss"
+	return 0
+}
+
+data_refresh_flowseal() {
+	local tmp="$DROB_TMP/flowseal.$$" zip="$DROB_TMP/flowseal.zip" url base out="$DROB_DATA_DIR/flowseal.txt.new"
+	rm -rf "$tmp" "$zip" "$out"
+	mkdir -p "$tmp" "$DROB_DATA_DIR" "$DROB_DATA_DIR/fakes"
+	if ! command -v unzip >/dev/null 2>&1; then return 1; fi
+	for url in \
+		"$DROB_ZM_RAW/files/Flowseal_str.zip" \
+		"https://github.com/$DROB_FLOWSEAL_REPO/archive/refs/heads/main.zip"; do
+		rm -f "$zip"
+		if http_get "$url" "$zip" 60 && [ -s "$zip" ] && unzip -tq "$zip" >/dev/null 2>&1; then break; fi
+		rm -f "$zip"
+	done
+	[ -s "$zip" ] || { rm -rf "$tmp" "$out"; return 1; }
+	unzip -oq "$zip" -d "$tmp" >>/dev/null 2>&1 || { rm -rf "$tmp" "$zip" "$out"; return 1; }
+	base="$tmp"
+	[ -d "$tmp/zapret-discord-youtube-main" ] && base="$tmp/zapret-discord-youtube-main"
+	parse_flowseal_dir "$base" "$out" || { rm -rf "$tmp" "$zip" "$out"; return 1; }
+	# сохраняем fake-файлы из архива в кэш
+	for p in "$base"/bin/*.bin "$tmp"/bin/*.bin; do
+		[ -s "$p" ] || continue
+		case "${p##*/}" in ACTIVE_*) continue ;; esac
+		cp -f "$p" "$DROB_DATA_DIR/fakes/${p##*/}" 2>/dev/null || true
+	done
+	if data_valid_catalog "$out" "Flowseal_"; then
+		mv -f "$out" "$DROB_DATA_DIR/flowseal.txt"
+		rm -rf "$tmp" "$zip"
+		return 0
+	fi
+	rm -rf "$tmp" "$zip" "$out"
+	return 1
+}
+
+data_refresh_zapret2() {
+	local up="$DROB_TMP/z2-upstream.$$" tmp="$DROB_TMP/z2-merged.$$" bak="$DROB_DATA_DIR/zapret2.conf"
+	mkdir -p "$DROB_DATA_DIR"
+	if ! http_get "$DROB_ZM_RAW/files/Zapret2/zapret2" "$up" 40 || [ ! -s "$up" ]; then
+		rm -f "$up"; return 1
+	fi
+	if ! grep -q '^config zapret2' "$up" || ! grep -q '^config strategy' "$up"; then
+		rm -f "$up"; return 1
+	fi
+	cp -f "$up" "$bak" 2>/dev/null || true
+	if [ -f "$DROB_Z2_CONFIG" ]; then
+		if ! z2_merge_configs "$up" "$DROB_Z2_CONFIG" "$tmp"; then
+			rm -f "$up" "$tmp"; return 1
+		fi
+		if ! sh -n "$tmp" >/dev/null 2>&1 || ! grep -q '^config zapret2' "$tmp" || ! grep -q '^config strategy' "$tmp"; then
+			rm -f "$up" "$tmp"; return 1
+		fi
+		cp -f "$DROB_Z2_CONFIG" "$DROB_DATA_DIR/zapret2.local.bak" 2>/dev/null || true
+		cp -f "$tmp" "$DROB_Z2_CONFIG.new.$$" || { rm -f "$up" "$tmp"; return 1; }
+		mv -f "$DROB_Z2_CONFIG.new.$$" "$DROB_Z2_CONFIG" || { rm -f "$up" "$tmp" "$DROB_Z2_CONFIG.new.$$"; return 1; }
+		rm -f /tmp/.uci/zapret2 2>/dev/null || true
+		if [ -x /etc/init.d/zapret2 ]; then
+			( set_engine zapret2; uci_sync_engine; engine_restart ) >/dev/null 2>&1 || {
+				cp -f "$DROB_DATA_DIR/zapret2.local.bak" "$DROB_Z2_CONFIG" 2>/dev/null || true
+				rm -f "$up" "$tmp" /tmp/.uci/zapret2
+				( set_engine zapret2; uci_sync_engine; engine_restart ) >/dev/null 2>&1 || true
+				return 1
+			}
+		fi
+		rm -f "$tmp"
+	fi
+	rm -f "$up"
+	data_z2_ensure_fakes "$DROB_Z2_CONFIG"
+	return 0
+}
+
+data_refresh_discord_hosts() {
+	local tmp="$DROB_TMP/discord-hosts.$$" dst
+	if ! http_get "$DROB_ZM_RAW/files/Zapret2/zapret_hosts_discord.txt" "$tmp" 25 || [ ! -s "$tmp" ]; then
+		rm -f "$tmp"; return 1
+	fi
+	if ! grep -qE '^[A-Za-z0-9.-]+\.[A-Za-z]' "$tmp"; then rm -f "$tmp"; return 1; fi
+	tr -d '\r' < "$tmp" > "$DROB_DATA_DIR/zapret_hosts_discord.txt" 2>/dev/null || { rm -f "$tmp"; return 1; }
+	rm -f "$tmp"
+	if [ -d /opt/zapret2/ipset ]; then
+		dst=/opt/zapret2/ipset/zapret_hosts_discord.txt
+		[ -f "$dst" ] && cp -f "$DROB_DATA_DIR/zapret_hosts_discord.txt" "$dst" 2>/dev/null || cp -f "$DROB_DATA_DIR/zapret_hosts_discord.txt" "$dst" 2>/dev/null || true
+	fi
+	return 0
+}
+
+refresh_tests() {
+	local base="https://raw.githubusercontent.com/$DROB_REPO/main/data" name tmp ok=0 bad=""
+	mkdir -p "$DROB_DATA_DIR"
+	for name in test-general-base.txt test-youtube.txt test-discord.txt; do
+		tmp="$DROB_DATA_DIR/.$name.$$"
+		if http_get "$base/$name" "$tmp" 25 && [ -s "$tmp" ] && grep -q '|https://' "$tmp" 2>/dev/null && ! head -c 256 "$tmp" 2>/dev/null | grep -qiE '<!doctype|<html'; then
+			mv -f "$tmp" "$DROB_DATA_DIR/$name"
+			ok=$((ok + 1))
+		else
+			rm -f "$tmp"; bad="$bad $name"
+		fi
+	done
+	[ -z "$bad" ] || info "Не обновлены тестовые списки:$bad (остались прежние)"
+	[ "$ok" -gt 0 ] && ok "Тестовые списки обновлены ($ok/3)"
+	[ "$ok" -gt 0 ]
+}
+
+refresh_rkn() {
+	local tmp="$DROB_TMP/rkn.$$" n
+	mkdir -p "$DROB_DATA_DIR"
+	if ! http_get "${DROB_RKN_URL:-$DROB_RKN_URL}" "$tmp" 45 || [ ! -s "$tmp" ]; then
+		rm -f "$tmp"; return 1
+	fi
+	n="$(grep -cE '^[A-Za-z0-9*][A-Za-z0-9.*-]*\.[A-Za-z]' "$tmp" 2>/dev/null)"
+	if [ "${n:-0}" -lt 100 ]; then rm -f "$tmp"; err "список РКН скачался неполным"; return 1; fi
+	tr -d '\r' < "$tmp" > "$DROB_DATA_DIR/rkn.txt" || { rm -f "$tmp"; return 1; }
+	rm -f "$tmp"
+	for dst in /opt/zapret/ipset/zapret-hosts-rkn.txt /opt/zapret2/ipset/zapret_hosts_rkn.txt; do
+		mkdir -p "${dst%/*}" 2>/dev/null || continue
+		cp -f "$DROB_DATA_DIR/rkn.txt" "$dst" 2>/dev/null && chmod 644 "$dst" 2>/dev/null || true
+	done
+	ok "Список РКН обновлён: $n доменов"
+	return 0
+}
+
+refresh_strategies() {
+	local ok=0 bad="" key url prefix
+	mkdir -p "$DROB_DATA_DIR" "$DROB_DATA_DIR/fakes"
+	for spec in "str-v.txt|$DROB_ZM_RAW/files/StrV|v" "str-youtube.txt|$DROB_ZM_RAW/files/StrYoutube|Yv" "str-discord.txt|$DROB_ZM_RAW/files/StrDiscord|Dv" "str-gvideo.txt|$DROB_ZM_RAW/files/StrGVideo|gVideo"; do
+		key="${spec%%|*}"; url="${spec#*|}"; prefix="${url##*|}"; url="${url%|*}"
+		if data_fetch_catalog "$key" "$url" "$prefix"; then ok=$((ok + 1)); else bad="$bad $key"; fi
+	done
+	if data_refresh_flowseal; then ok=$((ok + 1)); else bad="$bad flowseal"; fi
+	if data_refresh_zapret2; then ok=$((ok + 1)); else bad="$bad zapret2"; fi
+	data_refresh_discord_hosts || bad="$bad discord-hosts"
+	if [ "$ok" -gt 0 ]; then
+		[ -z "$bad" ] || info "Часть каталогов не обновилась:$bad (используются прежние)"
+		printf '%s\n' "$(date +%s)" > "$DROB_DATA_DIR/data.stamp" 2>/dev/null || true
+		ok "Каталоги стратегий обновлены"
+		return 0
+	fi
+	return 1
+}
+
+refresh_all_data() {
+	local mode="${1:-all}" rc=0
+	case "$mode" in
+		strategies) refresh_strategies || rc=1 ;;
+		tests) refresh_tests || rc=1 ;;
+		rkn) refresh_rkn || rc=1 ;;
+		all)
+			refresh_strategies || rc=1
+			refresh_tests || rc=1
+			refresh_rkn || rc=1
+			;;
+		*) return 1 ;;
+	esac
+	return "$rc"
+}
+
+maybe_refresh_data() {
+	[ -f /etc/openwrt_release ] || return 0
+	[ "${DROB_NO_AUTO_REFRESH:-0}" = 1 ] && return 0
+	[ "${DROB_NO_DATA_REFRESH:-0}" = 1 ] && return 0
+	[ "$(drob_setting_get auto_data 1)" = 1 ] || return 0
+	local checked now ttl flag
+	checked="$(drob_setting_get data_checked 0)"
+	now="$(date +%s)"
+	ttl="${DROB_DATA_TTL:-86400}"
+	case "$checked" in ''|*[!0-9]*) checked=0 ;; esac
+	[ $((now - checked)) -lt "$ttl" ] 2>/dev/null && return 0
+	refresh_strategies >/dev/null 2>&1 || true
+	refresh_tests >/dev/null 2>&1 || true
+	if [ -f "$DROB_DATA_DIR/rkn.txt" ] || [ -f "$DROB_DATA_DIR/rkn-enabled" ]; then
+		refresh_rkn >/dev/null 2>&1 || true
+	fi
+	drob_setting_set data_checked "$(date +%s)" 2>/dev/null || true
+	return 0
+}
+
+drob_setting_get() {
+	local key="$1" def="${2:-}" val=""
+	if [ -f "$DROB_SETTINGS_FILE" ]; then
+		val="$(sed -n "s/^$key=//p" "$DROB_SETTINGS_FILE" | tail -n 1)"
+	fi
+	[ -n "$val" ] || val="$def"
+	printf '%s' "$val"
+}
+
+drob_setting_set() {
+	local key="$1" val="$2" tmp
+	mkdir -p "$DROB_DATA_DIR" 2>/dev/null || return 1
+	tmp="$DROB_SETTINGS_FILE.tmp.$$"
+	if [ -f "$DROB_SETTINGS_FILE" ]; then
+		grep -v "^$key=" "$DROB_SETTINGS_FILE" > "$tmp" 2>/dev/null || : > "$tmp"
+	else
+		: > "$tmp"
+	fi
+	printf '%s=%s\n' "$key" "$val" >> "$tmp" || { rm -f "$tmp"; return 1; }
+	mv -f "$tmp" "$DROB_SETTINGS_FILE"
+}
+
+drob_self_path() {
+	local p="${DROB_SELF_PATH:-$0}"
+	case "$p" in /*) ;; *) p="$(pwd)/$p" ;; esac
+	readlink -f "$p" 2>/dev/null || printf '%s' "$p"
+}
+
+self_branch() {
+	local b
+	b="$(drob_setting_get branch main)"
+	case "$b" in dev|main) printf '%s' "$b" ;; *) printf 'main' ;; esac
+}
+
+self_resolve_target() {
+	local branch out id tag
+	branch="$(self_branch)"
+	out="$DROB_TMP/self-api.$$"
+	SELF_ID=""
+	SELF_URL=""
+	if [ "$branch" = dev ]; then
+		if http_get "https://api.github.com/repos/$DROB_REPO/commits/dev" "$out" 15; then
+			id="$(grep -o '"sha"[[:space:]]*:[[:space:]]*"[0-9a-f]\{40\}"' "$out" 2>/dev/null | head -n 1 | sed 's/.*"\([0-9a-f]\{40\}\)"$/\1/')"
+		fi
+		[ -n "${id:-}" ] || id="dev"
+		SELF_ID="$id"
+		SELF_URL="https://raw.githubusercontent.com/$DROB_REPO/dev/drob"
+	else
+		tag=""
+		if http_get "https://api.github.com/repos/$DROB_REPO/releases/latest" "$out" 15; then
+			tag="$(grep -o '"tag_name"[[:space:]]*:[[:space:]]*"[^"]*"' "$out" 2>/dev/null | head -n 1 | sed 's/.*"\([^"]*\)"$/\1/')"
+		fi
+		if [ -z "${tag:-}" ]; then
+			http_get "https://api.github.com/repos/$DROB_REPO/tags" "$out" 15 || true
+			tag="$(grep -o '"name"[[:space:]]*:[[:space:]]*"[^"]*"' "$out" 2>/dev/null | head -n 1 | sed 's/.*"\([^"]*\)"$/\1/')"
+		fi
+		[ -n "${tag:-}" ] || tag="main"
+		SELF_ID="$tag"
+		SELF_URL="https://raw.githubusercontent.com/$DROB_REPO/$tag/drob"
+	fi
+	rm -f "$out"
+}
+
+self_update_apply() {
+	local force="${1:-0}" branch selfp id url cur_id cur_branch tmp oldver newver newtmp
+	branch="$(self_branch)"
+	selfp="${DROB_SELF_PATH:-$(drob_self_path)}"
+	[ -n "$selfp" ] || { err "не удалось определить путь drob"; return 1; }
+	mkdir -p "$DROB_TMP" "$DROB_DATA_DIR" 2>/dev/null || true
+	self_resolve_target
+	id="$SELF_ID"
+	url="$SELF_URL"
+	[ -n "$id" ] && [ -n "$url" ] || { err "не удалось определить источник обновления"; return 1; }
+	cur_id="$(drob_setting_get self_id '')"
+	cur_branch="$(drob_setting_get self_branch '')"
+	if [ "$cur_id" = "$id" ] && [ "$cur_branch" = "$branch" ]; then
+		drob_setting_set self_checked "$(date +%s)" 2>/dev/null || true
+		if [ "${DROB_QUIET:-0}" != 1 ]; then info "drob уже последней версии ($branch: $id)"; fi
+		return 0
+	fi
+	tmp="$DROB_TMP/self-new.$$"
+	if ! http_get "$url" "$tmp" 30 || [ ! -s "$tmp" ]; then
+		rm -f "$tmp"
+		err "не удалось скачать обновление drob ($branch: $id)"
+		return 1
+	fi
+	if head -c 512 "$tmp" 2>/dev/null | grep -qiE '<!doctype|<html' \
+		|| ! head -n 1 "$tmp" 2>/dev/null | grep -q '^#!/bin/sh' \
+		|| ! grep -q 'DROB_VERSION=' "$tmp" \
+		|| ! sh -n "$tmp" >/dev/null 2>&1; then
+		rm -f "$tmp"
+		err "скачанный drob повреждён — обновление отменено"
+		return 1
+	fi
+	oldver=""
+	[ -f "$selfp" ] && oldver="$(sed -n 's/^DROB_VERSION="\([^"]*\)".*/\1/p' "$selfp" | head -n 1)"
+	if [ -f "$selfp" ] && cmp -s "$tmp" "$selfp"; then
+		rm -f "$tmp"
+		drob_setting_set self_id "$id" 2>/dev/null || true
+		drob_setting_set self_branch "$branch" 2>/dev/null || true
+		drob_setting_set self_checked "$(date +%s)" 2>/dev/null || true
+		if [ "${DROB_QUIET:-0}" != 1 ]; then info "drob уже последней версии ($branch: $id)"; fi
+		return 0
+	fi
+	newver="$(sed -n 's/^DROB_VERSION="\([^"]*\)".*/\1/p' "$tmp" | head -n 1)"
+	mkdir -p "$DROB_BACKUP_DIR" 2>/dev/null || true
+	[ -f "$selfp" ] && cp -f "$selfp" "$DROB_BACKUP_DIR/drob-$(date +%Y%m%d-%H%M%S).bak" 2>/dev/null || true
+	newtmp="${selfp}.new.$$"
+	if ! cp -f "$tmp" "$newtmp" 2>/dev/null || ! chmod 755 "$newtmp" 2>/dev/null || ! mv -f "$newtmp" "$selfp" 2>/dev/null; then
+		rm -f "$tmp" "$newtmp"
+		err "не удалось установить обновление в $selfp"
+		return 1
+	fi
+	rm -f "$tmp"
+	drob_setting_set self_id "$id" 2>/dev/null || true
+	drob_setting_set self_branch "$branch" 2>/dev/null || true
+	drob_setting_set self_checked "$(date +%s)" 2>/dev/null || true
+	if [ "${DROB_QUIET:-0}" != 1 ]; then
+		ok "drob обновлён: ${oldver:-?} → ${newver:-?} ($branch: $id)"
+	fi
+	return 0
+}
+
+maybe_self_update() {
+	[ "${DROB_NO_SELF_UPDATE:-0}" = 1 ] && return 0
+	[ "${DROB_NO_AUTO_REFRESH:-0}" = 1 ] && return 0
+	[ "$(drob_setting_get auto_update 1)" = 1 ] || return 0
+	[ -f /etc/openwrt_release ] || return 0
+	local checked now ttl
+	checked="$(drob_setting_get self_checked 0)"
+	now="$(date +%s)"
+	ttl="${DROB_SELF_TTL:-86400}"
+	case "$checked" in ''|*[!0-9]*) checked=0 ;; esac
+	[ $((now - checked)) -lt "$ttl" ] 2>/dev/null && return 0
+	self_update_apply 0 >/dev/null 2>&1 || true
+	drob_setting_set self_checked "$(date +%s)" 2>/dev/null || true
+	return 0
+}
+
 ver_gt() {
 	awk -v a="$1" -v b="$2" '
 	BEGIN {
@@ -646,6 +1212,9 @@ z2_install_default_config() {
 	[ -f /etc/config/zapret2 ] || return 0
 	local cfg=/etc/config/zapret2
 	if ! grep -q "config strategy 'v1'" /etc/config/zapret2 2>/dev/null; then
+		if [ -s "$DROB_DATA_DIR/zapret2.conf" ] && grep -q '^config zapret2' "$DROB_DATA_DIR/zapret2.conf" && grep -q '^config strategy' "$DROB_DATA_DIR/zapret2.conf"; then
+			cp -f "$DROB_DATA_DIR/zapret2.conf" "$cfg"
+		else
 		cat > "$cfg" <<'DROB_Z2_CONF'
 
 config zapret2 'main'
@@ -1761,8 +2330,10 @@ config strategy 'default'
 	list protocol 'tcp'
 config finder 'finder'
 DROB_Z2_CONF
+		fi
 		chmod 0644 "$cfg"
 	fi
+	data_z2_ensure_fakes "$cfg" 2>/dev/null || true
 	mkdir -p /opt/zapret2/ipset
 	for f in zapret_hosts_user.txt zapret_hosts_user_exclude.txt zapret_hosts_youtube.txt zapret_hosts_googlevideo.txt zapret-ip-exclude.txt zapret-ip-exclude6.txt; do
 		touch "/opt/zapret2/ipset/$f" 2>/dev/null || true
@@ -1833,6 +2404,7 @@ install_zapret2_engine() {
 		info "Записан расширенный набор стратегий Zapret2"
 	fi
 	[ -f "$E_UCI_CONFIG" ] || { err "не создан /etc/config/zapret2"; return 1; }
+	data_z2_ensure_fakes "$E_UCI_CONFIG" >/dev/null 2>&1 || true
 	[ -x /opt/zapret2/init.d/openwrt/uci2config ] && /opt/zapret2/init.d/openwrt/uci2config >/dev/null 2>&1 || true
 	rm -f /tmp/luci-indexcache* /tmp/luci-modulecache/* 2>/dev/null || true
 	engine_enable
@@ -2037,32 +2609,205 @@ DROB_STRAT_EOF
 	esac
 }
 
-z1_current_strategy() {
-	local v=""
-	[ -f /etc/config/zapret ] || { printf ''; return 0; }
-	v="$(grep -oE -- '--comment=Strategy__v[0-9]+' /etc/config/zapret 2>/dev/null | head -n 1 | sed 's/.*Strategy__//')"
-	if [ -n "$v" ]; then printf '%s' "$v"; return 0; fi
-	if grep -q -- "option NFQWS_OPT" /etc/config/zapret 2>/dev/null; then printf 'custom'; else printf ''; fi
+z1_catalog_names() {
+	local kind="$1" f names=""
+	case "$kind" in
+		main)
+			f="$DROB_DATA_DIR/str-v.txt"
+			if [ -s "$f" ]; then
+				names="$(sed -n 's/^#\(v[0-9][0-9]*\)$/\1/p' "$f" | tr '\n' ' ')"
+			fi
+			[ -n "$names" ] || names="$(z1_builtin_names | tr '\n' ' ')"
+			;;
+		flowseal)
+			f="$DROB_DATA_DIR/flowseal.txt"
+			[ -s "$f" ] && names="$(sed -n 's/^#\(Flowseal_[A-Za-z0-9_]*\)$/\1/p' "$f" | tr '\n' ' ')"
+			;;
+		youtube)
+			f="$DROB_DATA_DIR/str-youtube.txt"
+			[ -s "$f" ] && names="$(sed -n 's/^#\(Yv[0-9][0-9]*\)$/\1/p' "$f" | tr '\n' ' ')"
+			;;
+		discord)
+			f="$DROB_DATA_DIR/str-discord.txt"
+			[ -s "$f" ] && names="$(sed -n 's/^#\(Dv[0-9][0-9]*\)$/\1/p' "$f" | tr '\n' ' ')"
+			;;
+		gvideo)
+			f="$DROB_DATA_DIR/str-gvideo.txt"
+			[ -s "$f" ] && names="$(sed -n 's/^#\(gVideo[0-9][0-9]*\)$/\1/p' "$f" | tr '\n' ' ')"
+			;;
+	esac
+	printf '%s' "$names"
 }
 
-z1_apply_named() {
-	local name="$1" body tmp
+z1_get_body() {
+	local name="$1" body="" f
+	case "$name" in
+		v[0-9]*)
+			f="$DROB_DATA_DIR/str-v.txt"
+			if [ -s "$f" ]; then body="$(data_catalog_body "$f" "$name")"; fi
+			if [ -z "$body" ]; then body="$(z1_builtin_opt "$name" 2>/dev/null)" || return 1; fi
+			body="$(printf '%s\n' "$body" | grep -v '^--comment=Strategy__' | sed '/^[[:space:]]*$/d')"
+			;;
+		Flowseal_*)
+			body="$(data_catalog_body "$DROB_DATA_DIR/flowseal.txt" "$name")"
+			;;
+		Yv[0-9]*)
+			body="$(data_catalog_body "$DROB_DATA_DIR/str-youtube.txt" "$name")"
+			;;
+		Dv[0-9]*)
+			body="$(data_catalog_body "$DROB_DATA_DIR/str-discord.txt" "$name")"
+			;;
+		gVideo[0-9]*)
+			body="$(data_catalog_body "$DROB_DATA_DIR/str-gvideo.txt" "$name")"
+			;;
+		*) return 1 ;;
+	esac
+	[ -n "$body" ] || return 1
+	printf '%s\n' "$body"
+}
+
+z1_opt_body_from_file() {
+	local cfg="${1:-/etc/config/zapret}"
+	[ -f "$cfg" ] || return 0
+	sed -n "/^[[:space:]]*option NFQWS_OPT '[[:space:]]*$/,/^[[:space:]]*'[[:space:]]*$/p" "$cfg" 2>/dev/null | sed '1d;$d'
+}
+
+z1_current_parts() {
+	local cfg="${1:-/etc/config/zapret}" body parts
+	body="$(z1_opt_body_from_file "$cfg")"
+	[ -n "$body" ] || return 0
+	parts="$(printf '%s\n' "$body" | sed -n 's/^#\(v[0-9][0-9]*\|Flowseal_[A-Za-z0-9_]*\|Yv[0-9][0-9]*\|Dv[0-9][0-9]*\|gVideo[0-9][0-9]*\)$/\1/p' | awk '!s[$0]++' | tr '\n' ',' | sed 's/,$//')"
+	if [ -n "$parts" ]; then
+		printf '%s' "$parts"
+		return 0
+	fi
+	body="$(printf '%s\n' "$body" | sed -n 's/.*--comment=Strategy__\(v[0-9][0-9]*\).*/\1/p' | head -n 1)"
+	[ -n "$body" ] && printf '%s' "$body"
+}
+
+z1_build_block() {
+	local out="$1"; shift
+	local main="" yv="" dv="" gv="" name body tmpd
+	[ $# -gt 0 ] || { err "не выбраны компоненты стратегии Zapret"; return 1; }
+	for name in "$@"; do
+		case "$name" in
+			v[0-9]*|Flowseal_*)
+				[ -z "$main" ] || { err "выберите только одну основную стратегию Zapret"; return 1; }
+				main="$name" ;;
+			Yv[0-9]*)
+				[ -z "$yv" ] || { err "выберите только одну YouTube-стратегию"; return 1; }
+				yv="$name" ;;
+			Dv[0-9]*)
+				[ -z "$dv" ] || { err "выберите только одну Discord-стратегию"; return 1; }
+				dv="$name" ;;
+			gVideo[0-9]*)
+				[ -z "$gv" ] || { err "выберите только одну gVideo-стратегию"; return 1; }
+				gv="$name" ;;
+			*) err "неизвестная стратегия Zapret: $name"; return 1 ;;
+		esac
+	done
+	: > "$out" || return 1
+	addpart() {
+		local nm="$1"
+		local b
+		b="$(z1_get_body "$nm")" || { err "нет стратегии $nm (выполните drob refresh)"; return 1; }
+		[ -n "$b" ] || { err "пустая стратегия $nm"; return 1; }
+		[ -s "$out" ] && printf '\n--new\n' >> "$out"
+		printf '#%s\n%s\n' "$nm" "$b" >> "$out"
+	}
+	if [ -n "$main" ]; then addpart "$main" || return 1; fi
+	if [ -n "$yv" ]; then addpart "$yv" || return 1; fi
+	if [ -n "$dv" ]; then
+		body="$(z1_get_body "$dv")" || { err "нет стратегии $dv (выполните drob refresh)"; return 1; }
+		[ -s "$out" ] && printf '\n--new\n' >> "$out"
+		{
+			printf '#%s\n' "$dv"
+			printf '%s\n' "--filter-udp=19294-19344,50000-50100" "--filter-l7=discord,stun" \
+				"--dpi-desync=fake" "--dpi-desync-fake-discord=/opt/zapret/files/fake/stun.bin" \
+				"--dpi-desync-fake-stun=/opt/zapret/files/fake/stun.bin" "--dpi-desync-repeats=6" \
+				"--new"
+			printf '%s\n' "$body"
+		} >> "$out"
+	fi
+	if [ -n "$gv" ]; then addpart "$gv" || return 1; fi
+	return 0
+}
+
+z1_ports_for_block() {
+	local file="$1" tcp="80,443" udp="443"
+	grep -qxF -- "--filter-tcp=$Z1_PORTS_TCP" "$file" 2>/dev/null && tcp="$tcp,$Z1_PORTS_TCP"
+	grep -qxF -- "--filter-udp=$Z1_PORTS_UDP" "$file" 2>/dev/null && udp="$udp,$Z1_PORTS_UDP"
+	if grep -q '^#Dv[0-9]' "$file" 2>/dev/null; then
+		tcp="$tcp,2053,2083,2087,2096,8443"
+		udp="$udp,19294-19344,50000-50100"
+	fi
+	printf '%s|%s' "$tcp" "$udp"
+}
+
+z1_apply_parts() {
+	local tmp="$DROB_TMP/z1opt.$$" rkn_flag="$DROB_DATA_DIR/rkn-z1" tcp udp r
 	set_engine zapret
-	body="$(z1_builtin_opt "$name" 2>/dev/null)" || { err "неизвестная стратегия Zapret: $name"; return 1; }
 	[ -x /etc/init.d/zapret ] || { err "Zapret не установлен"; return 1; }
-	[ "${DROB_QUIET:-0}" = 1 ] || info "Применяем стратегию Zapret $name"
-	tmp="$DROB_TMP/z1opt.$$"
-	printf '%s\n' "$body" > "$tmp"
+	z1_build_block "$tmp" "$@" || { rm -f "$tmp"; return 1; }
+	if [ -f "$rkn_flag" ]; then
+		if grep -qxF -- '--hostlist-exclude=/opt/zapret/ipset/zapret-hosts-user-exclude.txt' "$tmp"; then
+			awk 'BEGIN{EX="--hostlist-exclude=/opt/zapret/ipset/zapret-hosts-user-exclude.txt";U="--hostlist=/opt/zapret/ipset/zapret-hosts-user.txt";R="--hostlist=/opt/zapret/ipset/zapret-hosts-rkn.txt"}
+				$0==EX{print U;print R;next}{print}' "$tmp" > "$tmp.rkn" && mv -f "$tmp.rkn" "$tmp"
+		else
+			warn "режим РКН не применён: стратегия не содержит строку hostlist-exclude"
+		fi
+	fi
+	[ -s "$DROB_DATA_DIR/rkn.txt" ] && [ -f "$rkn_flag" ] && {
+		mkdir -p /opt/zapret/ipset 2>/dev/null
+		cp -f "$DROB_DATA_DIR/rkn.txt" /opt/zapret/ipset/zapret-hosts-rkn.txt 2>/dev/null || true
+	}
+	data_z1_ensure_fakes "$tmp"
 	uci set zapret.config.NFQWS_OPT="$(cat "$tmp")" || { rm -f "$tmp"; return 1; }
 	uci set zapret.config.MODE_FILTER='hostlist' 2>/dev/null || true
-	uci set zapret.config.NFQWS_PORTS_TCP='80,443' 2>/dev/null || true
-	uci set zapret.config.NFQWS_PORTS_UDP='443' 2>/dev/null || true
-	uci commit zapret 2>/dev/null || true
+	r="$(z1_ports_for_block "$tmp")"; tcp="${r%%|*}"; udp="${r#*|}"
+	uci set zapret.config.NFQWS_PORTS_TCP="$tcp" 2>/dev/null || true
+	uci set zapret.config.NFQWS_PORTS_UDP="$udp" 2>/dev/null || true
+	uci commit zapret 2>/dev/null || { rm -f "$tmp"; err "не удалось сохранить конфиг Zapret"; return 1; }
 	rm -f "$tmp"
 	uci_sync_engine
 	if [ "${DROB_NO_RESTART:-0}" != 1 ]; then
 		engine_restart || { err "служба Zapret не перезапустилась"; return 1; }
 	fi
+	return 0
+}
+
+z1_current_strategy() {
+	z1_current_parts
+}
+
+z1_apply_named() {
+	local name="$1" cur="" main="" yv="" dv="" gv="" p x
+	set_engine zapret
+	[ -n "$name" ] || { err "не указана стратегия"; return 1; }
+	case "$name" in
+		v[0-9]*|Flowseal_*|Yv[0-9]*|Dv[0-9]*|gVideo[0-9]*) ;;
+		*) err "неизвестная стратегия Zapret: $name"; return 1 ;;
+	esac
+	cur="$(z1_current_parts | tr ',' ' ')"
+	for p in $cur; do
+		case "$p" in
+			v[0-9]*|Flowseal_*) main="$p" ;;
+			Yv[0-9]*) yv="$p" ;;
+			Dv[0-9]*) dv="$p" ;;
+			gVideo[0-9]*) gv="$p" ;;
+		esac
+	done
+	case "$name" in
+		v[0-9]*|Flowseal_*) main="$name" ;;
+		Yv[0-9]*) yv="$name" ;;
+		Dv[0-9]*) dv="$name" ;;
+		gVideo[0-9]*) gv="$name" ;;
+	esac
+	[ "${DROB_QUIET:-0}" = 1 ] || info "Применяем стратегию Zapret $name"
+	set --
+	for x in "$main" "$yv" "$dv" "$gv"; do [ -n "$x" ] && set -- "$@" "$x"; done
+	[ $# -gt 0 ] || { err "нечего применять"; return 1; }
+	z1_apply_parts "$@" || return 1
 	[ "${DROB_QUIET:-0}" = 1 ] || ok "Стратегия Zapret: $name"
 	return 0
 }
@@ -2098,6 +2843,7 @@ z2_apply_named() {
 	uci_sync_engine
 	if [ "${DROB_NO_RESTART:-0}" != 1 ]; then
 		engine_restart || { err "служба Zapret2 не перезапустилась"; return 1; }
+		rkn_z2_reapply
 	fi
 	[ "${DROB_QUIET:-0}" = 1 ] || ok "Стратегия Zapret2: $name"
 	return 0
@@ -2106,7 +2852,10 @@ z2_apply_named() {
 engine_strategy_list() {
 	set_engine "$1"
 	if [ "$1" = zapret ]; then
-		z1_builtin_names
+		local n
+		for n in $(z1_catalog_names main) $(z1_catalog_names flowseal) $(z1_catalog_names youtube) $(z1_catalog_names discord) $(z1_catalog_names gvideo); do
+			printf '%s\n' "$n"
+		done
 	else
 		z2_sections
 	fi
@@ -2128,6 +2877,174 @@ engine_strategy_set() {
 	local e="$1" n="$2"
 	set_engine "$e"
 	if [ "$e" = zapret ]; then z1_apply_named "$n"; else z2_apply_named "$n"; fi
+}
+
+# ── Сборка стратегии вручную ─────────────────────────────────────────────────
+compose_engine() {
+	local e="${1:-}"; shift || true
+	set_engine "$e" 2>/dev/null || die "движок должен быть zapret или zapret2"
+	engine_installed || die "$E_LABEL не установлен"
+	[ $# -gt 0 ] || die "укажите стратегии для сборки или запустите без аргументов в терминале"
+	if [ "$e" = zapret2 ]; then
+		local sec n desired=""
+		for n in "$@"; do
+			sec=0
+			for s in $(z2_sections); do [ "$s" = "$n" ] && { sec=1; break; }; done
+			[ "$sec" = 1 ] || die "стратегия Zapret2 не найдена: $n"
+			case " $desired " in *" $n "*) ;; *) desired="${desired:+$desired }$n" ;; esac
+		done
+		desired="$(printf '%s\n' $desired)"
+		z2_apply_desired "$desired" || die "не удалось применить стратегию Zapret2"
+		ok "Стратегия Zapret2 собрана: $(engine_strategy_display zapret2)"
+	else
+		z1_apply_parts "$@" || return 1
+		ok "Стратегия Zapret собрана: $(engine_strategy_display zapret)"
+	fi
+	return 0
+}
+
+compose_z2_menu() {
+	local prof cat secs sel names choice c i n cur out
+	sel="$(engine_strategy_current zapret2 | tr ',' ' ')"
+	while :; do
+		screen_clear
+		printf '\n%bСборка стратегии Zapret2%b\n' "$BOLD" "$RST"
+		printf '%b%s%b\n\n' "$DIM" "-----------------------------------" "$RST"
+		i=0
+		for prof in general_tls youtube_tls youtube_quic discord_main discord_media discord_voice games_tcp games_udp general_http general_quic dns; do
+			i=$((i + 1))
+			cur=""
+			for s in $sel; do
+				[ "$(strategy_profile zapret2 "$s")" = "$prof" ] && cur="${cur:+$cur, }$s"
+			done
+			printf '  %2d. %-20s %s\n' "$i" "$(profile_label "$prof")" "${cur:-—}"
+		done
+		cat <<'EOF'
+
+  a. Применить композит
+  b. Назад
+EOF
+		printf '\n  Выбор: '; read -r choice
+		case "$choice" in
+			b|B|и|И|'') return 0 ;;
+			a|A|ф|Ф)
+				if [ -z "$sel" ]; then err "не выбрано ни одной стратегии"; pause; continue; fi
+				compose_engine zapret2 $sel || true
+				pause
+				;;
+			*[!0-9]*|'') ;;
+			*)
+				prof=""
+				i=0
+				for cat in general_tls youtube_tls youtube_quic discord_main discord_media discord_voice games_tcp games_udp general_http general_quic dns; do
+					i=$((i + 1)); [ "$i" = "$choice" ] && prof="$cat"
+				done
+				[ -n "$prof" ] || { err "нет такого пункта"; pause; continue; }
+				names=""
+				for s in $(z2_sections); do
+					[ "$(strategy_profile zapret2 "$s")" = "$prof" ] && names="$names $s"
+				done
+				if [ -z "$names" ]; then err "нет стратегий для профиля $(profile_label "$prof")"; pause; continue; fi
+				while :; do
+					screen_clear
+					printf '\n%bПрофиль: %s%b\n\n' "$BOLD" "$(profile_label "$prof")" "$RST"
+					i=0
+					for s in $names; do i=$((i + 1)); printf '  %2d. %s\n' "$i" "$s"; done
+					printf '   0. Не использовать в этом профиле\n   b. Назад\n\n  Выбор: '
+					read -r c
+					case "$c" in
+						b|B|и|И|'') break ;;
+						0)
+							out=""
+							for s in $sel; do [ "$(strategy_profile zapret2 "$s")" = "$prof" ] || out="${out:+$out }$s"; done
+							sel="$out"
+							break
+							;;
+						*[!0-9]*) ;;
+						*)
+							n="$(printf '%s\n' $names | sed -n "${c}p")"
+							[ -n "$n" ] || { err "нет стратегии с номером $c"; pause; continue; }
+							out=""
+							for s in $sel; do [ "$(strategy_profile zapret2 "$s")" = "$prof" ] || out="${out:+$out }$s"; done
+							sel="${out:+$out }$n"
+							break
+							;;
+					esac
+				done
+				;;
+		esac
+	done
+}
+
+compose_z1_menu() {
+	local main="" yv="" dv="" gv="" cur parts p cat names n c choice i curval out prof label
+	cur="$(z1_current_parts | tr ',' ' ')"
+	for p in $cur; do
+		case "$p" in
+			v[0-9]*|Flowseal_*) main="$p" ;;
+			Yv[0-9]*) yv="$p" ;;
+			Dv[0-9]*) dv="$p" ;;
+			gVideo[0-9]*) gv="$p" ;;
+		esac
+	done
+	while :; do
+		screen_clear
+		printf '\n%bСборка стратегии Zapret%b\n' "$BOLD" "$RST"
+		printf '%b%s%b\n\n' "$DIM" "-------------------------------" "$RST"
+		printf '  1. Основная стратегия   %s\n' "${main:-—}"
+		printf '  2. YouTube (Yv)         %s\n' "${yv:-—}"
+		printf '  3. Discord (Dv)         %s\n' "${dv:-—}"
+		printf '  4. googlevideo (gVideo) %s\n' "${gv:-—}"
+		cat <<'EOF'
+
+  a. Применить
+  b. Назад
+EOF
+		printf '\n  Выбор: '; read -r choice
+		case "$choice" in
+			b|B|и|И|'') return 0 ;;
+			a|A|ф|Ф)
+				set --; [ -n "$main" ] && set -- "$@" "$main"; [ -n "$yv" ] && set -- "$@" "$yv"; [ -n "$dv" ] && set -- "$@" "$dv"; [ -n "$gv" ] && set -- "$@" "$gv"
+				if [ $# -eq 0 ]; then err "не выбрано ни одной стратегии"; pause; continue; fi
+				z1_apply_parts "$@" || true
+				pause
+				;;
+			1|2|3|4)
+				case "$choice" in 1) prof=main; label="Основная";; 2) prof=youtube; label="YouTube (Yv)";; 3) prof=discord; label="Discord (Dv)";; 4) prof=gvideo; label="googlevideo (gVideo)";; esac
+				names="$(z1_catalog_names "$prof")"
+				if [ -z "$names" ]; then err "каталог для профиля $label не загружен — выполните drob refresh"; pause; continue; fi
+				while :; do
+					screen_clear
+					printf '\n%b%s%b\n\n' "$BOLD" "$label" "$RST"
+					i=0
+					for n in $names; do i=$((i + 1)); printf '  %2d. %s\n' "$i" "$n"; done
+					printf '   0. Не использовать\n   b. Назад\n\n  Выбор: '
+					read -r c
+					case "$c" in
+						b|B|и|И|'') break ;;
+						0)
+							case "$prof" in main) main="";; youtube) yv="";; discord) dv="";; gvideo) gv="";; esac
+							break
+							;;
+						*[!0-9]*) ;;
+						*)
+							n="$(printf '%s\n' $names | sed -n "${c}p")"
+							[ -n "$n" ] || { err "нет стратегии с номером $c"; pause; continue; }
+							case "$prof" in main) main="$n";; youtube) yv="$n";; discord) dv="$n";; gvideo) gv="$n";; esac
+							break
+							;;
+					esac
+				done
+				;;
+		esac
+	done
+}
+
+compose_menu() {
+	local e="$1"
+	set_engine "$e"
+	engine_installed || { err "$E_LABEL не установлен"; pause; return 1; }
+	if [ "$e" = zapret2 ]; then compose_z2_menu; else compose_z1_menu; fi
 }
 
 # ── Тестирование и автоподбор ────────────────────────────────────────────────
@@ -2163,9 +3080,14 @@ test_write_urls() {
 		set +f
 		return 0
 	fi
+	local cache="$DROB_DATA_DIR/test-$group.txt"
+	[ "$group" = general ] && cache="$DROB_DATA_DIR/test-general-base.txt"
+	if [ -s "$cache" ] && grep -q '|https://' "$cache" 2>/dev/null; then
+		cp -f "$cache" "$out" 2>/dev/null || true
+	fi
 	case "$group" in
 		general)
-			cat >> "$out" <<'EOF'
+			[ -s "$out" ] || cat >> "$out" <<'EOF'
 gosuslugi.ru|https://www.gosuslugi.ru
 esia.gosuslugi.ru|https://esia.gosuslugi.ru
 nalog.ru|https://nalog.ru
@@ -2203,14 +3125,18 @@ EOF
 			awk -F'|' '!seen[$1]++' "$out" > "$out.tmp" && mv -f "$out.tmp" "$out"
 			;;
 		youtube)
-			set -f
-			for d in $DROB_TEST_YT_DOMAINS; do printf '%s|https://%s/\n' "$d" "$d"; done > "$out"
-			set +f
+			if [ ! -s "$out" ]; then
+				set -f
+				for d in $DROB_TEST_YT_DOMAINS; do printf '%s|https://%s/\n' "$d" "$d"; done > "$out"
+				set +f
+			fi
 			;;
 		discord)
-			set -f
-			for d in $DROB_TEST_DISCORD_DOMAINS; do printf '%s|https://%s/\n' "$d" "$d"; done > "$out"
-			set +f
+			if [ ! -s "$out" ]; then
+				set -f
+				for d in $DROB_TEST_DISCORD_DOMAINS; do printf '%s|https://%s/\n' "$d" "$d"; done > "$out"
+				set +f
+			fi
 			;;
 	esac
 }
@@ -2719,6 +3645,7 @@ z2_apply_desired() {
 	[ "$rc" = 0 ] || return 1
 	uci_sync_engine
 	engine_restart >/dev/null 2>&1 || return 1
+	rkn_z2_reapply
 	return 0
 }
 
@@ -2747,7 +3674,8 @@ smart_abort_restore() {
 }
 
 z2_smart_autopick() {
-	local mode="${1:-}" with_synth=0 log bak orig_enabled was_running=0
+	local target="${1:-all}" with_synth="${2:-0}" log bak orig_enabled was_running=0
+	local want_general=0 want_youtube=0 want_discord=0
 	local url_general url_youtube url_discord total_general total_youtube total_discord
 	local ctrl_frac_general ctrl_frac_youtube ctrl_frac_discord
 	local ctrl_ok_general=0 ctrl_ok_youtube=0 ctrl_ok_discord=0
@@ -2761,7 +3689,13 @@ z2_smart_autopick() {
 	local topfrac_general="" topfrac_youtube="" topfrac_discord=""
 	local grp prof urls cur_ok ctrl_ok cur_frac ctrl_frac res e1 e2 e3 e4 e5 bname evaluated_any=0 desired s p
 	local sections_list testable_count=0
-	[ "$mode" = all ] && with_synth=1
+	case "$target" in
+		all) want_general=1; want_youtube=1; want_discord=1 ;;
+		general) want_general=1 ;;
+		youtube) want_youtube=1 ;;
+		discord) want_discord=1 ;;
+		*) err "неизвестная группа для автоподбора: $target (general|youtube|discord|all)"; return 1 ;;
+	esac
 	set_engine zapret2
 	engine_installed || die "Zapret2 не установлен"
 	[ -f "$DROB_Z2_CONFIG" ] || die "не найден $DROB_Z2_CONFIG"
@@ -2789,61 +3723,77 @@ z2_smart_autopick() {
 	trap 'smart_abort_restore' INT TERM HUP
 	orig_enabled="$(engine_strategy_current zapret2 | tr ',' ' ')"
 	heading "Умный подбор Zapret2"
+	[ "$target" != all ] && info "Группа: $(test_group_label "$target")"
 	kv "Кандидатов" "$(z2_sections | grep -c . 2>/dev/null)"
 	kv_chain "Текущая" "$(engine_strategy_display zapret2)"
 
 	info "Готовим домены для тестирования…"
-	total_general="$(test_prepare_group general)"
 	url_general="$(test_urls_path general)"
-	total_youtube="$(test_prepare_group youtube)"
 	url_youtube="$(test_urls_path youtube)"
-	total_discord="$(test_prepare_group discord)"
 	url_discord="$(test_urls_path discord)"
-	printf '  %b%s%b\n' "$BOLD" "основные" "$RST"
-	test_print_urls "$url_general"
-	printf '  %b%s%b\n' "$BOLD" "YouTube" "$RST"
-	test_print_urls "$url_youtube"
-	printf '  %b%s%b\n' "$BOLD" "Discord" "$RST"
-	test_print_urls "$url_discord"
+	total_general=0; total_youtube=0; total_discord=0
+	if [ "$want_general" = 1 ]; then
+		total_general="$(test_prepare_group general)"
+		printf '  %b%s%b\n' "$BOLD" "основные" "$RST"
+		test_print_urls "$url_general"
+	fi
+	if [ "$want_youtube" = 1 ]; then
+		total_youtube="$(test_prepare_group youtube)"
+		printf '  %b%s%b\n' "$BOLD" "YouTube" "$RST"
+		test_print_urls "$url_youtube"
+	fi
+	if [ "$want_discord" = 1 ]; then
+		total_discord="$(test_prepare_group discord)"
+		printf '  %b%s%b\n' "$BOLD" "Discord" "$RST"
+		test_print_urls "$url_discord"
+	fi
 
+	ctrl_frac_general="0/0"; ctrl_frac_youtube="0/0"; ctrl_frac_discord="0/0"
+	ctrl_ok_general=0; ctrl_ok_youtube=0; ctrl_ok_discord=0
 	info "Контрольный тест без Zapret2…"
 	engine_stop >/dev/null 2>&1 || true
-	ctrl_frac_general="$(probe_urls "$url_general" "$DROB_TMP/smart-ctrl-general.log")"
-	ctrl_ok_general="${ctrl_frac_general%%/*}"
-	test_print_score "Контроль [основные · без Zapret2]" "$ctrl_frac_general" "$(cat "$DROB_TMP/smart-ctrl-general.log.avg" 2>/dev/null || echo 0)"
-	{
-		printf '\n=== Контроль [основные] %s ===\n' "$ctrl_frac_general"
-		cat "$DROB_TMP/smart-ctrl-general.log" 2>/dev/null
-	} >> "$log"
-	ctrl_frac_youtube="$(probe_urls "$url_youtube" "$DROB_TMP/smart-ctrl-youtube.log")"
-	ctrl_ok_youtube="${ctrl_frac_youtube%%/*}"
-	test_print_score "Контроль [YouTube · без Zapret2]" "$ctrl_frac_youtube" "$(cat "$DROB_TMP/smart-ctrl-youtube.log.avg" 2>/dev/null || echo 0)"
-	{
-		printf '\n=== Контроль [YouTube] %s ===\n' "$ctrl_frac_youtube"
-		cat "$DROB_TMP/smart-ctrl-youtube.log" 2>/dev/null
-	} >> "$log"
-	ctrl_frac_discord="$(probe_urls "$url_discord" "$DROB_TMP/smart-ctrl-discord.log")"
-	ctrl_ok_discord="${ctrl_frac_discord%%/*}"
-	test_print_score "Контроль [Discord · без Zapret2]" "$ctrl_frac_discord" "$(cat "$DROB_TMP/smart-ctrl-discord.log.avg" 2>/dev/null || echo 0)"
-	{
-		printf '\n=== Контроль [Discord] %s ===\n' "$ctrl_frac_discord"
-		cat "$DROB_TMP/smart-ctrl-discord.log" 2>/dev/null
-	} >> "$log"
+	if [ "$want_general" = 1 ]; then
+		ctrl_frac_general="$(probe_urls "$url_general" "$DROB_TMP/smart-ctrl-general.log")"
+		ctrl_ok_general="${ctrl_frac_general%%/*}"
+		test_print_score "Контроль [основные · без Zapret2]" "$ctrl_frac_general" "$(cat "$DROB_TMP/smart-ctrl-general.log.avg" 2>/dev/null || echo 0)"
+		{
+			printf '\n=== Контроль [основные] %s ===\n' "$ctrl_frac_general"
+			cat "$DROB_TMP/smart-ctrl-general.log" 2>/dev/null
+		} >> "$log"
+	fi
+	if [ "$want_youtube" = 1 ]; then
+		ctrl_frac_youtube="$(probe_urls "$url_youtube" "$DROB_TMP/smart-ctrl-youtube.log")"
+		ctrl_ok_youtube="${ctrl_frac_youtube%%/*}"
+		test_print_score "Контроль [YouTube · без Zapret2]" "$ctrl_frac_youtube" "$(cat "$DROB_TMP/smart-ctrl-youtube.log.avg" 2>/dev/null || echo 0)"
+		{
+			printf '\n=== Контроль [YouTube] %s ===\n' "$ctrl_frac_youtube"
+			cat "$DROB_TMP/smart-ctrl-youtube.log" 2>/dev/null
+		} >> "$log"
+	fi
+	if [ "$want_discord" = 1 ]; then
+		ctrl_frac_discord="$(probe_urls "$url_discord" "$DROB_TMP/smart-ctrl-discord.log")"
+		ctrl_ok_discord="${ctrl_frac_discord%%/*}"
+		test_print_score "Контроль [Discord · без Zapret2]" "$ctrl_frac_discord" "$(cat "$DROB_TMP/smart-ctrl-discord.log.avg" 2>/dev/null || echo 0)"
+		{
+			printf '\n=== Контроль [Discord] %s ===\n' "$ctrl_frac_discord"
+			cat "$DROB_TMP/smart-ctrl-discord.log" 2>/dev/null
+		} >> "$log"
+	fi
 	engine_start >/dev/null 2>&1 || engine_restart >/dev/null 2>&1 || true
 
-	if [ "$total_general" -gt 0 ] && [ "$ctrl_ok_general" -lt "$total_general" ]; then
+	if [ "$want_general" = 1 ] && [ "$total_general" -gt 0 ] && [ "$ctrl_ok_general" -lt "$total_general" ]; then
 		act_general=1
-	else
+	elif [ "$want_general" = 1 ]; then
 		info "Основные TLS: без Zapret2 доступно $ctrl_frac_general — профиль не трогаем"
 	fi
-	if [ "$total_youtube" -gt 0 ] && [ "$ctrl_ok_youtube" -lt "$total_youtube" ]; then
+	if [ "$want_youtube" = 1 ] && [ "$total_youtube" -gt 0 ] && [ "$ctrl_ok_youtube" -lt "$total_youtube" ]; then
 		act_youtube=1
-	else
+	elif [ "$want_youtube" = 1 ]; then
 		info "YouTube TLS: без Zapret2 доступно $ctrl_frac_youtube — профиль не трогаем"
 	fi
-	if [ "$total_discord" -gt 0 ] && [ "$ctrl_ok_discord" -lt "$total_discord" ]; then
+	if [ "$want_discord" = 1 ] && [ "$total_discord" -gt 0 ] && [ "$ctrl_ok_discord" -lt "$total_discord" ]; then
 		act_discord=1
-	else
+	elif [ "$want_discord" = 1 ]; then
 		info "Discord основной: без Zapret2 доступно $ctrl_frac_discord — профиль не трогаем"
 	fi
 
@@ -2860,8 +3810,8 @@ z2_smart_autopick() {
 			act_general=0
 		fi
 	else
-		cur_frac_general="$ctrl_frac_general"
-		cur_ok_general="$ctrl_ok_general"
+		cur_frac_general="${ctrl_frac_general:-0/0}"
+		cur_ok_general="${ctrl_ok_general:-0}"
 	fi
 	if [ "$act_youtube" = 1 ]; then
 		cur_frac_youtube="$(probe_urls "$url_youtube" "$DROB_TMP/smart-current-youtube.log")"
@@ -2876,8 +3826,8 @@ z2_smart_autopick() {
 			act_youtube=0
 		fi
 	else
-		cur_frac_youtube="$ctrl_frac_youtube"
-		cur_ok_youtube="$ctrl_ok_youtube"
+		cur_frac_youtube="${ctrl_frac_youtube:-0/0}"
+		cur_ok_youtube="${ctrl_ok_youtube:-0}"
 	fi
 	if [ "$act_discord" = 1 ]; then
 		cur_frac_discord="$(probe_urls "$url_discord" "$DROB_TMP/smart-current-discord.log")"
@@ -2892,8 +3842,8 @@ z2_smart_autopick() {
 			act_discord=0
 		fi
 	else
-		cur_frac_discord="$ctrl_frac_discord"
-		cur_ok_discord="$ctrl_ok_discord"
+		cur_frac_discord="${ctrl_frac_discord:-0/0}"
+		cur_ok_discord="${ctrl_ok_discord:-0}"
 	fi
 
 	for grp in general youtube discord; do
@@ -3107,7 +4057,10 @@ test_print_score() {
 }
 
 cmd_test_engine() {
-	local e="$1" names s cat secs glog urls sc cnt label total_log any=0
+	local e="${1:-}" target="${2:-all}"
+	local names s cat secs glog urls sc cnt label total_log any=0 avg
+	[ -n "$e" ] || die "укажите движок"
+	case "$target" in general|youtube|discord|all) ;; *) die "неизвестная группа: $target (general|youtube|discord|all)" ;; esac
 	set_engine "$e"
 	engine_installed || die "$E_LABEL не установлен"
 	if ! engine_running; then
@@ -3116,126 +4069,160 @@ cmd_test_engine() {
 	mkdir -p "$DROB_TMP"
 	total_log="$DROB_TMP/test-$e.log"
 	: > "$total_log"
-	heading "Проверка $E_LABEL"
+	if [ "$target" = all ]; then
+		heading "Проверка $E_LABEL"
+	else
+		heading "Проверка $E_LABEL · $(test_group_label "$target")"
+	fi
 	wrap_chain "  стратегия: " "             " "$(engine_strategy_display "$e")" 13
 	names="$(engine_strategy_current "$e" | tr ',' ' ')"
-	for cat in general youtube discord games dns; do
-		secs=""
-		if [ -z "$names" ]; then
-			[ "$cat" = general ] && secs="—"
-		else
-			for s in $names; do
-				[ "$(strategy_category "$e" "$s")" = "$cat" ] && secs="${secs:+$secs, }$s"
-			done
-		fi
-		[ -n "$secs" ] || continue
-		label="$(test_group_label "$cat")"
-		case "$cat" in
-			games|dns)
+	if [ "$e" = zapret ]; then
+		for cat in general youtube discord; do
+			[ "$target" = all ] || [ "$target" = "$cat" ] || continue
+			label="$(test_group_label "$cat")"
+			cnt="$(test_prepare_group "$cat")"
+			urls="$(test_urls_path "$cat")"
+			printf '\n  %bГруппа «%s»%b · стратегия: %s\n' "$BOLD" "$label" "$RST" "${names:-—}"
+			test_print_urls "$urls"
+			glog="$DROB_TMP/test-$e-$cat.log"
+			sc="$(probe_urls "$urls" "$glog")"
+			avg="$(cat "$glog.avg" 2>/dev/null || echo 0)"
+			test_print_log "$glog"
+			test_print_score "Результат $label" "$sc" "$avg"
+			{
+				printf '=== %s [%s] %s ===\n' "$E_LABEL" "$label" "$sc"
+				cat "$glog"
+				echo
+			} >> "$total_log"
+			any=1
+		done
+	else
+		for cat in general youtube discord; do
+			if [ "$target" != all ] && [ "$target" != "$cat" ]; then continue; fi
+			secs=""
+			if [ -n "$names" ]; then
+				for s in $names; do
+					[ "$(strategy_category "$e" "$s")" = "$cat" ] && secs="${secs:+$secs, }$s"
+				done
+			fi
+			if [ "$target" != all ]; then
+				[ -n "$secs" ] || secs="—"
+			elif [ -z "$names" ] && [ "$cat" = general ]; then
+				secs="—"
+			fi
+			[ -n "$secs" ] || continue
+			label="$(test_group_label "$cat")"
+			cnt="$(test_prepare_group "$cat")"
+			urls="$(test_urls_path "$cat")"
+			printf '\n  %bГруппа «%s»%b · секции: %s\n' "$BOLD" "$label" "$RST" "$secs"
+			test_print_urls "$urls"
+			glog="$DROB_TMP/test-$e-$cat.log"
+			sc="$(probe_urls "$urls" "$glog")"
+			avg="$(cat "$glog.avg" 2>/dev/null || echo 0)"
+			test_print_log "$glog"
+			test_print_score "Результат $label" "$sc" "$avg"
+			{
+				printf '=== %s [%s] %s ===\n' "$E_LABEL" "$label" "$sc"
+				cat "$glog"
+				echo
+			} >> "$total_log"
+			any=1
+		done
+		if [ "$target" = all ] && [ -n "$names" ]; then
+			for cat in games dns; do
+				secs=""
+				for s in $names; do
+					[ "$(strategy_category "$e" "$s")" = "$cat" ] && secs="${secs:+$secs, }$s"
+				done
+				[ -n "$secs" ] || continue
+				label="$(test_group_label "$cat")"
 				info "Группа «$label» ($secs): HTTP-тест не применяется"
 				printf '=== %s [%s] пропущено: %s ===\n' "$E_LABEL" "$label" "$secs" >> "$total_log"
-				continue
-				;;
-		esac
-		any=1
-		cnt="$(test_prepare_group "$cat")"
-		urls="$(test_urls_path "$cat")"
-		printf '\n  %bГруппа «%s»%b · секции: %s\n' "$BOLD" "$label" "$RST" "$secs"
-		test_print_urls "$urls"
-		glog="$DROB_TMP/test-$e-$cat.log"
-		sc="$(probe_urls "$urls" "$glog")"
-		test_print_log "$glog"
-		test_print_score "Результат $label" "$sc" "$(cat "$glog.avg" 2>/dev/null || echo 0)"
-		{
-			printf '=== %s [%s] %s ===\n' "$E_LABEL" "$label" "$sc"
-			cat "$glog"
-			echo
-		} >> "$total_log"
-	done
-	[ "$any" = 1 ] || info "Нет групп, доступных для HTTP-проверки"
+			done
+		fi
+	fi
+	[ "$any" = 1 ] || info "Нет выбранных групп для проверки"
 	info "Журнал: $total_log"
 }
 
-autopick_engine() {
-	local e="$1" mode="${2:-}" cands="" c cat label urls glog log bak best="" bestcat="" bestok=0 besttot=0 bestfrac="" sc okc total rc=0
-	local groups="" cnt
-	set_engine "$e"
-	engine_installed || die "$E_LABEL не установлен"
-	if [ "$e" = zapret2 ]; then
-		z2_smart_autopick "$mode"
-		return $?
-	fi
-	mkdir -p "$DROB_TMP"
-	log="$DROB_TMP/autopick-$e.log"
-	: > "$log"
-	if [ "$e" = zapret ]; then
-		cands="$(z1_builtin_names)"
-	else
-		if [ "$mode" = all ]; then cands="$(z2_sections)"; else cands="$(z2_sections | grep -E '^v[0-9]+$' || true)"; [ -n "$cands" ] || cands="$(z2_sections)"; fi
-	fi
-	[ -n "$cands" ] || { err "нет стратегий для проверки"; return 1; }
-	bak="$DROB_TMP/autopick-$e.bak"
+z1_autopick_profile() {
+	local target="$1" log="$2" cands="" c urls glog sc avg ok best="" bestok=0 bestavg=0 bestfrac="" label cnt bak rc=0
+	case "$target" in
+		general) cands="$(z1_catalog_names main) $(z1_catalog_names flowseal)" ;;
+		youtube) cands="$(z1_catalog_names youtube) $(z1_catalog_names gvideo)" ;;
+		discord) cands="$(z1_catalog_names discord)" ;;
+	esac
+	[ -n "$cands" ] || { err "нет стратегий для профиля $target — выполните drob refresh"; return 1; }
+	label="$(test_group_label "$target")"
+	cnt="$(test_prepare_group "$target")"
+	urls="$(test_urls_path "$target")"
+	printf '\n  %bПрофиль «%s»%b · кандидатов: %s\n' "$BOLD" "$label" "$RST" "$(printf '%s\n' $cands | grep -c .)"
+	test_print_urls "$urls"
+	bak="$DROB_TMP/z1-autopick-$target.bak"
 	cp -f "$E_UCI_CONFIG" "$bak" 2>/dev/null || true
-	heading "Автоподбор $E_LABEL"
-	kv "Кандидатов" "$(printf '%s\n' "$cands" | grep -c .)"
-	kv_chain "Текущая" "$(engine_strategy_display "$e")"
+	{
+		printf '\n=== Zapret [%s] кандидатов: %s ===\n' "$label" "$(printf '%s\n' $cands | grep -c .)"
+	} >> "$log"
 	for c in $cands; do
-		cat="$(strategy_category "$e" "$c")"
-		case "$cat" in
-			general|youtube|discord)
-				case " $groups " in *" $cat "*) ;; *) groups="${groups:+$groups }$cat" ;; esac
-				;;
-		esac
-	done
-	info "Готовим домены для тестирования…"
-	for cat in general youtube discord; do
-		case " $groups " in *" $cat "*) ;; *) continue ;; esac
-		cnt="$(test_prepare_group "$cat")"
-		urls="$(test_urls_path "$cat")"
-		printf '  %b%s%b\n' "$BOLD" "$(test_group_label "$cat")" "$RST"
-		test_print_urls "$urls"
-	done
-	for c in $cands; do
-		cat="$(strategy_category "$e" "$c")"
-		label="$(test_group_label "$cat")"
-		case "$cat" in
-			games|dns)
-				info "Пропускаем $c — категория «$label», HTTP-тест не применяется"
-				printf '%s\t%s\tпропущена\n' "$c" "$cat" >> "$log"
-				continue
-				;;
-		esac
-		urls="$(test_urls_path "$cat")"
-		cnt="$(test_url_count "$urls")"
-		[ "$cnt" -gt 0 ] 2>/dev/null || { info "Пропускаем $c — нет доменов для категории $label"; continue; }
-		info "Проверяем $c [$label, доменов: $cnt]…"
-		DROB_QUIET=1 DROB_NO_RESTART=0 engine_strategy_set "$e" "$c" >/dev/null 2>&1 || { err "$c: не применилась"; printf '%s\t%s\tошибка\n' "$c" "$cat" >> "$log"; continue; }
+		info "Проверяем $c [$label]…"
+		if ! DROB_QUIET=1 DROB_NO_RESTART=0 engine_strategy_set zapret "$c" >/dev/null 2>&1; then
+			err "$c: не применилась"
+			printf '%s\tошибка\n' "$c" >> "$log"
+			continue
+		fi
 		sleep 1
-		glog="$DROB_TMP/autopick-$e-detail.$$"
+		glog="$DROB_TMP/z1-detail.$$"
 		sc="$(probe_urls "$urls" "$glog")"
+		avg="$(cat "$glog.avg" 2>/dev/null || echo 0)"
 		{
 			printf '\n=== %s [%s, %s] ===\n' "$c" "$label" "$sc"
-			cat "$glog"
+			cat "$glog" 2>/dev/null
 		} >> "$log"
-		rm -f "$glog"
-		test_print_score "$c [$label]" "$sc"
-		okc="${sc%%/*}"; total="${sc##*/}"
-		if [ "${okc:-0}" -gt 0 ] 2>/dev/null && [ "${total:-0}" -gt 0 ] 2>/dev/null; then
-			if [ -z "$best" ] || [ $((okc * besttot)) -gt $((bestok * total)) ] || { [ $((okc * besttot)) -eq $((bestok * total)) ] && [ "$total" -gt "$besttot" ]; }; then
-				best="$c"; bestcat="$cat"; bestok="$okc"; besttot="$total"; bestfrac="$sc"
-			fi
+		test_print_score "$c [$label]" "$sc" "$avg"
+		ok="${sc%%/*}"
+		rm -f "$glog" "$glog.avg"
+		[ "${ok:-0}" -gt 0 ] 2>/dev/null || continue
+		if [ -z "$best" ] || [ "$ok" -gt "$bestok" ] || { [ "$ok" = "$bestok" ] && [ "${avg:-0}" -gt 0 ] && { [ "$bestavg" -le 0 ] || [ "$avg" -lt "$bestavg" ]; }; }; then
+			best="$c"; bestok="$ok"; bestavg="${avg:-0}"; bestfrac="$sc"
 		fi
 	done
 	if [ -n "$best" ]; then
-		engine_strategy_set "$e" "$best" >/dev/null 2>&1 || true
-		ok "Лучшая: $best ($bestfrac, $(test_group_label "$bestcat")) — применена"
+		engine_strategy_set zapret "$best" >/dev/null 2>&1 || true
+		ok "Выбран $best для «$label»: $bestfrac"
 	else
 		[ -f "$bak" ] && cp -f "$bak" "$E_UCI_CONFIG" 2>/dev/null || true
+		rm -f /tmp/.uci/zapret 2>/dev/null || true
+		uci_sync_engine
 		engine_restart >/dev/null 2>&1 || true
-		warn "не удалось подобрать стратегию — возвращена прежняя"
+		warn "не удалось подобрать стратегию для «$label» — оставлена прежняя"
 		rc=1
 	fi
 	rm -f "$bak"
+	return "$rc"
+}
+
+autopick_engine() {
+	local e="${1:-}" target="${2:-all}" synth="${3:-0}"
+	[ -n "$e" ] || die "укажите движок"
+	case "$target" in general|youtube|discord|all) ;; *) die "неизвестная группа: $target" ;; esac
+	set_engine "$e"
+	engine_installed || die "$E_LABEL не установлен"
+	if [ "$e" = zapret2 ]; then
+		z2_smart_autopick "$target" "$synth"
+		return $?
+	fi
+	local log="$DROB_TMP/autopick-zapret.log" rc=0 p
+	mkdir -p "$DROB_TMP"
+	: > "$log"
+	heading "Автоподбор Zapret"
+	kv_chain "Текущая" "$(engine_strategy_display zapret)"
+	if [ "$target" = all ]; then
+		for p in general youtube discord; do
+			z1_autopick_profile "$p" "$log" || rc=1
+		done
+	else
+		z1_autopick_profile "$target" "$log" || rc=1
+	fi
 	info "Журнал: $log"
 	return "$rc"
 }
@@ -3251,12 +4238,121 @@ cmd_autostart() {
 	esac
 }
 
+# ── Списки РКН ───────────────────────────────────────────────────────────────
+rkn_patch_body_file() { # on|off file
+	local mode="$1" file="$2" tmp
+	tmp="$file.rkn.$$"
+	[ -f "$file" ] || return 1
+	if [ "$mode" = on ]; then
+		grep -qxF -- '--hostlist-exclude=/opt/zapret/ipset/zapret-hosts-user-exclude.txt' "$file" || return 1
+		awk 'BEGIN{EX="--hostlist-exclude=/opt/zapret/ipset/zapret-hosts-user-exclude.txt";U="--hostlist=/opt/zapret/ipset/zapret-hosts-user.txt";R="--hostlist=/opt/zapret/ipset/zapret-hosts-rkn.txt"}
+			$0==EX { print U; print R; next }
+			{ print }' "$file" > "$tmp" || { rm -f "$tmp"; return 1; }
+	else
+		awk 'BEGIN{EX="--hostlist-exclude=/opt/zapret/ipset/zapret-hosts-user-exclude.txt";U="--hostlist=/opt/zapret/ipset/zapret-hosts-user.txt";R="--hostlist=/opt/zapret/ipset/zapret-hosts-rkn.txt"}
+			$0==R { next }
+			$0==U { print EX; next }
+			{ print }' "$file" > "$tmp" || { rm -f "$tmp"; return 1; }
+	fi
+	mv -f "$tmp" "$file"
+}
+
+rkn_ensure_files() {
+	if [ ! -s "$DROB_DATA_DIR/rkn.txt" ]; then
+		refresh_rkn >/dev/null 2>&1 || true
+	fi
+	[ -s "$DROB_DATA_DIR/rkn.txt" ] || return 1
+	mkdir -p /opt/zapret/ipset /opt/zapret2/ipset 2>/dev/null || true
+	for dst in /opt/zapret/ipset/zapret-hosts-rkn.txt /opt/zapret2/ipset/zapret_hosts_rkn.txt; do
+		mkdir -p "${dst%/*}" 2>/dev/null || continue
+		cp -f "$DROB_DATA_DIR/rkn.txt" "$dst" 2>/dev/null || true
+		chmod 644 "$dst" 2>/dev/null || true
+	done
+	return 0
+}
+
+rkn_z1_apply() {
+	local action="$1" tmp="$DROB_TMP/rkn-z1.$$" body cfg=/etc/config/zapret
+	set_engine zapret
+	[ -x /etc/init.d/zapret ] || [ -f "$cfg" ] || { err "Zapret не установлен"; return 1; }
+	case "$action" in on|1) action=on ;; off|0) action=off ;; *) err "укажите on или off"; return 1 ;; esac
+	if [ "$action" = on ]; then
+		rkn_ensure_files || { err "список РКН не загружен — выполните drob refresh rkn"; return 1; }
+		z1_opt_body_from_file "$cfg" > "$tmp"
+		[ -s "$tmp" ] || { rm -f "$tmp"; err "в конфиге Zapret нет NFQWS_OPT"; return 1; }
+		if ! rkn_patch_body_file on "$tmp"; then
+			rm -f "$tmp"; err "текущая стратегия не подходит для списков РКН"
+			return 1
+		fi
+		touch /opt/zapret/ipset/zapret-hosts-user.txt 2>/dev/null || true
+		mkdir -p "$DROB_DATA_DIR"; : > "$DROB_DATA_DIR/rkn-z1"
+	else
+		mkdir -p "$DROB_TMP"
+		z1_opt_body_from_file "$cfg" > "$tmp"
+		[ -s "$tmp" ] && rkn_patch_body_file off "$tmp" || true
+		rm -f "$DROB_DATA_DIR/rkn-z1"
+	fi
+	uci set zapret.config.NFQWS_OPT="$(cat "$tmp")" || { rm -f "$tmp"; err "не удалось записать NFQWS_OPT"; return 1; }
+	uci commit zapret 2>/dev/null || true
+	rm -f "$tmp"
+	uci_sync_engine
+	engine_restart >/dev/null 2>&1 || warn "служба Zapret не перезапустилась"
+	[ "$action" = on ] && ok "Списки РКН включены для Zapret" || ok "Списки РКН выключены для Zapret"
+	return 0
+}
+
+rkn_z2_apply() {
+	local action="$1" s p found=0 cfg="$DROB_Z2_CONFIG"
+	set_engine zapret2
+	[ -f "$cfg" ] || { err "Zapret2 не установлен"; return 1; }
+	case "$action" in on|1) action=on ;; off|0) action=off ;; *) err "укажите on или off"; return 1 ;; esac
+	mkdir -p "$DROB_DATA_DIR"
+	if [ "$action" = on ]; then
+		rkn_ensure_files || { err "список РКН не загружен — выполните drob refresh rkn"; return 1; }
+		uci -q get zapret2.list_hosts_rkn >/dev/null 2>&1 || {
+			uci set zapret2.list_hosts_rkn=list
+			uci set zapret2.list_hosts_rkn.path='/opt/zapret2/ipset/zapret_hosts_rkn.txt'
+		}
+		for s in $(z2_sections); do
+			[ "$(uci -q get "zapret2.$s.enabled" 2>/dev/null)" = 1 ] || continue
+			p="$(strategy_profile zapret2 "$s")"
+			case "$p" in general_tls|general_http|general_quic) ;; *) continue ;; esac
+			found=1
+			if ! z2_strategy_block "$s" | grep -q "list hostlist 'list_hosts_rkn'"; then
+				uci add_list "zapret2.$s.hostlist=list_hosts_rkn" 2>/dev/null || true
+			fi
+		done
+		[ "$found" = 1 ] || { err "нет включённой общей стратегии Zapret2 для режима РКН"; return 1; }
+		: > "$DROB_DATA_DIR/rkn-z2"
+	else
+		for s in $(z2_sections); do
+			if z2_strategy_block "$s" | grep -q "list hostlist 'list_hosts_rkn'"; then
+				uci -q del_list "zapret2.$s.hostlist=list_hosts_rkn" 2>/dev/null || true
+			fi
+		done
+		rm -f "$DROB_DATA_DIR/rkn-z2"
+	fi
+	uci commit zapret2 2>/dev/null || true
+	uci_sync_engine
+	engine_restart >/dev/null 2>&1 || warn "служба Zapret2 не перезапустилась"
+	[ "$action" = on ] && ok "Списки РКН включены для Zapret2" || ok "Списки РКН выключены для Zapret2"
+	return 0
+}
+
+rkn_z2_reapply() {
+	[ -f "$DROB_DATA_DIR/rkn-z2" ] || return 0
+	rkn_z2_apply on >/dev/null 2>&1 || true
+}
+
 # ── Списки и исключения ──────────────────────────────────────────────────────
 list_path_for() {
 	case "$1" in
 		user) printf '%s' "$E_USER_LIST" ;;
 		exclude) printf '%s' "$E_EXCLUDE_LIST" ;;
 		ip) printf '%s' "$E_IP_LIST" ;;
+		rkn)
+			if [ "$E" = zapret ]; then printf '%s' "/opt/zapret/ipset/zapret-hosts-rkn.txt"; else printf '%s' "/opt/zapret2/ipset/zapret_hosts_rkn.txt"; fi
+			;;
 	esac
 }
 
@@ -3264,13 +4360,18 @@ show_lists() {
 	set_engine "$1"
 	heading "Списки $E_LABEL"
 	local k f n
-	for k in user exclude ip; do
+	for k in user exclude ip rkn; do
 		f="$(list_path_for "$k")"
 		[ -f "$f" ] || touch "$f" 2>/dev/null || true
 		n="$(grep -cve '^[[:space:]]*$' "$f" 2>/dev/null)"
 		n="${n:-0}"
 		kv "$k" "$n записей · $f"
 	done
+	if [ "$E" = zapret ]; then
+		[ -f "$DROB_DATA_DIR/rkn-z1" ] && kv "РКН режим" "включён" || kv "РКН режим" "выключен"
+	else
+		[ -f "$DROB_DATA_DIR/rkn-z2" ] && kv "РКН режим" "включён" || kv "РКН режим" "выключен"
+	fi
 }
 
 lists_add() {
@@ -3318,6 +4419,8 @@ lists_menu() {
   3. Редактировать исключения IP (ip)
   4. Добавить запись
   5. Очистить список
+  6. Обновить список РКН
+  7. Включить/выключить режим РКН
   b. Назад
 EOF
 		printf '  Выбор: '; read -r c
@@ -3331,8 +4434,16 @@ EOF
 				lists_add "$e" "$k" "$v" || true
 				;;
 			5)
-				printf '  Какой список очистить (user/exclude/ip): '; read -r k
+				printf '  Какой список очистить (user/exclude/ip/rkn): '; read -r k
 				lists_clear "$e" "$k" || true
+				;;
+			6) refresh_rkn || true ;;
+			7)
+				if [ "$e" = zapret ]; then
+					if [ -f "$DROB_DATA_DIR/rkn-z1" ]; then rkn_z1_apply off || true; else rkn_z1_apply on || true; fi
+				else
+					if [ -f "$DROB_DATA_DIR/rkn-z2" ]; then rkn_z2_apply off || true; else rkn_z2_apply on || true; fi
+				fi
 				;;
 			b|B|и|И|'') return 0 ;;
 		esac
@@ -3414,6 +4525,67 @@ settings_ipv6() {
 	uci_sync_engine
 	ok "IPv6 $E_LABEL: $v"
 	confirm "Перезапустить $E_LABEL сейчас?" && engine_restart
+}
+
+show_drob_settings() {
+	local au ad chk dt
+	au="$(drob_setting_get auto_update 1)"; ad="$(drob_setting_get auto_data 1)"
+	chk="$(drob_setting_get self_checked 0)"
+	dt="$(drob_setting_get data_checked 0)"
+	heading "Настройки drob"
+	kv "Версия" "$DROB_VERSION"
+	kv "Ветка обновлений" "$(self_branch) (dev — коммит, main — релиз)"
+	kv "Автообновление drob" "$( [ "$au" = 1 ] && echo вкл || echo выкл )"
+	kv "Автообновление данных" "$( [ "$ad" = 1 ] && echo вкл || echo выкл )"
+	kv "Данные" "$DROB_DATA_DIR"
+	kv "Последняя проверка" "$( [ "${chk:-0}" -gt 0 ] 2>/dev/null && date -d "@$chk" 2>/dev/null || [ "${chk:-0}" -gt 0 ] 2>/dev/null && echo "$chk" || echo — )"
+	[ -n "$dt" ] && [ "$dt" -gt 0 ] 2>/dev/null && kv "Данные обновлены" "$(date -d "@$dt" 2>/dev/null || echo "$dt")"
+}
+
+auto_maintenance() {
+	[ "${AUTO_MAINT_DONE:-0}" = 1 ] && return 0
+	AUTO_MAINT_DONE=1
+	[ "${DROB_NO_AUTO_REFRESH:-0}" = 1 ] && return 0
+	[ "${DROB_NO_SELF_UPDATE:-0}" != 1 ] && maybe_self_update >/dev/null 2>&1 || true
+	maybe_refresh_data >/dev/null 2>&1 || true
+	return 0
+}
+
+settings_drob_menu() {
+	local c v
+	while :; do
+		screen_clear
+		show_drob_settings
+		cat <<'EOF'
+
+  1. Ветка обновлений: dev / main
+  2. Автообновление drob: вкл / выкл
+  3. Автообновление стратегий и списков: вкл / выкл
+  4. Обновить drob сейчас
+  5. Обновить стратегии, тесты и РКН (refresh)
+  6. Обновить только список РКН
+  b. Назад
+EOF
+		printf '  Выбор: '; read -r c
+		case "$c" in
+			1)
+				if [ "$(self_branch)" = dev ]; then v=main; else v=dev; fi
+				drob_setting_set branch "$v"
+				ok "Ветка обновлений: $v"
+				;;
+			2)
+				if [ "$(drob_setting_get auto_update 1)" = 1 ]; then drob_setting_set auto_update 0; else drob_setting_set auto_update 1; fi
+				;;
+			3)
+				if [ "$(drob_setting_get auto_data 1)" = 1 ]; then drob_setting_set auto_data 0; else drob_setting_set auto_data 1; fi
+				;;
+			4) self_update_apply 1 || true ;;
+			5) refresh_all_data all || true ;;
+			6) refresh_rkn || true ;;
+			b|B|и|И|'') return 0 ;;
+		esac
+		pause
+	done
 }
 
 settings_menu() {
@@ -3589,24 +4761,46 @@ menu_test() {
 		printf '\n%bПроверка и подбор: %s%b\n' "$BOLD" "$E_LABEL" "$RST"
 		if [ "$e" = zapret2 ]; then
 			cat <<'EOF'
-  1. Проверить текущую стратегию
-  2. Умный подбор (композит из готовых)
-  3. Умный подбор + свои стратегии
+  1. Проверить текущую стратегию (все группы)
+  2. Проверить только основные
+  3. Проверить только YouTube
+  4. Проверить только Discord
+  5. Умный подбор: основные
+  6. Умный подбор: YouTube
+  7. Умный подбор: Discord
+  8. Умный подбор: все (готовые)
+  9. Умный подбор: все + свои стратегии
+  c. Собрать стратегию из встроенных
   b. Назад
 EOF
 		else
 			cat <<'EOF'
-  1. Проверить текущую стратегию
-  2. Подобрать лучшую стратегию (v1–v10)
-  3. Подобрать среди всех стратегий
+  1. Проверить текущую стратегию (все группы)
+  2. Проверить только основные
+  3. Проверить только YouTube
+  4. Проверить только Discord
+  5. Подобрать: основные
+  6. Подобрать: YouTube
+  7. Подобрать: Discord
+  8. Подобрать: все группы
+  c. Собрать стратегию из встроенных
   b. Назад
 EOF
 		fi
 		printf '  Выбор: '; read -r c
 		case "$c" in
-			1) cmd_test_engine "$e"; pause ;;
-			2) autopick_engine "$e" || true; pause ;;
-			3) autopick_engine "$e" all || true; pause ;;
+			1) cmd_test_engine "$e" all; pause ;;
+			2) cmd_test_engine "$e" general; pause ;;
+			3) cmd_test_engine "$e" youtube; pause ;;
+			4) cmd_test_engine "$e" discord; pause ;;
+			5)
+				if [ "$e" = zapret2 ]; then autopick_engine "$e" general 0 || true; else autopick_engine "$e" general 0 || true; fi
+				pause ;;
+			6) autopick_engine "$e" youtube 0 || true; pause ;;
+			7) autopick_engine "$e" discord 0 || true; pause ;;
+			8) autopick_engine "$e" all 0 || true; pause ;;
+			9) [ "$e" = zapret2 ] && { autopick_engine "$e" all 1 || true; pause; } ;;
+			c|C|с|С) compose_menu "$e" ;;
 			b|B|и|И|'') return 0 ;;
 		esac
 	done
@@ -3658,6 +4852,7 @@ menu_engine() {
   7. Блобы / fake-файлы
   8. Настройки
   9. Резервные копии
+  c. Собрать стратегию из встроенных
   d. Диагностика
   b. Назад
 EOF
@@ -3694,6 +4889,7 @@ EOF
 			7) blobs_show "$e"; pause ;;
 			8) settings_menu "$e" ;;
 			9) menu_backups "$e" ;;
+			c|C|с|С) compose_menu "$e" ;;
 			d|D|в|В) engine_diag "$e"; pause ;;
 			b|B|и|И|'') return 0 ;;
 		esac
@@ -3702,6 +4898,7 @@ EOF
 
 menu_main() {
 	local c
+	auto_maintenance
 	while :; do
 		screen_clear
 		cmd_status
@@ -3713,6 +4910,7 @@ menu_main() {
   4. Резервные копии
   5. Диагностика
   6. Обновить всё
+  7. Настройки и обновление drob
   q. Выход
 EOF
 		printf '\n  Выбор: '; read -r c
@@ -3729,6 +4927,7 @@ EOF
 				;;
 			5) doctor; pause ;;
 			6) update_all; pause ;;
+			7) settings_drob_menu ;;
 			q|Q|й|Й|'') return 0 ;;
 		esac
 	done
@@ -3756,11 +4955,33 @@ main() {
 	init_env
 	local cmd="$1"; shift
 	case "$cmd" in
+		install|strategy|test|autopick|compose|lists) auto_maintenance ;;
+	esac
+	case "$cmd" in
 		status) cmd_status "$@" ;;
 		install) [ $# -ge 1 ] || die "укажите движок"; install_engine "$1" ;;
 		remove) [ $# -ge 1 ] || die "укажите движок"; remove_engine "$1" ;;
 		update)
-			if [ $# -eq 0 ] || [ "$1" = all ]; then update_all; else update_engine "$1"; fi
+			case "${1:-all}" in
+				drob|self|script) self_update_apply 1 ;;
+				all) update_all ;;
+				zapret|zapret2) update_engine "$1" ;;
+				*) die "использование: drob update [zapret|zapret2|all|drob]" ;;
+			esac
+			;;
+		self-update) self_update_apply 1 ;;
+		refresh)
+			local mode="${1:-all}"
+			case "$mode" in strategies|tests|rkn|all) refresh_all_data "$mode" ;; *) die "refresh [strategies|tests|rkn|all]" ;; esac
+			;;
+		compose)
+			[ $# -ge 1 ] || die "укажите движок: drob compose <zapret|zapret2> [стратегии...]"
+			local ce="$1"; shift
+			if [ $# -eq 0 ]; then
+				if [ -t 0 ] && [ -t 1 ]; then compose_menu "$ce"; else die "укажите стратегии для сборки"; fi
+			else
+				compose_engine "$ce" "$@"
+			fi
 			;;
 		start) [ $# -ge 1 ] || die "укажите движок"; set_engine "$1"; engine_start && ok "$E_LABEL запущен" ;;
 		stop) [ $# -ge 1 ] || die "укажите движок"; set_engine "$1"; engine_stop && ok "$E_LABEL остановлен" ;;
@@ -3775,15 +4996,33 @@ main() {
 				*) die "strategy list|current|set" ;;
 			esac
 			;;
-		test) [ $# -ge 1 ] || die "укажите движок"; cmd_test_engine "$1" ;;
-		autopick) [ $# -ge 1 ] || die "укажите движок"; autopick_engine "$1" "${2:-}" ;;
+		test) [ $# -ge 1 ] || die "укажите движок"; cmd_test_engine "$1" "${2:-all}" ;;
+		autopick)
+			[ $# -ge 1 ] || die "укажите движок"
+			local ae="$1"; shift
+			local at=all as=0 aa
+			for aa in "$@"; do
+				case "$aa" in
+					general|youtube|discord|all) at="$aa" ;;
+					--synth|synth) as=1 ;;
+					*) die "autopick [general|youtube|discord|all] [--synth]" ;;
+				esac
+			done
+			autopick_engine "$ae" "$at" "$as"
+			;;
 		lists)
 			local sub="${1:-}"; shift || true
 			case "$sub" in
 				show) [ $# -ge 1 ] || die "укажите движок"; show_lists "$1" ;;
-				add) [ $# -ge 3 ] || die "использование: drob lists add <engine> <user|exclude|ip> <value>"; lists_add "$1" "$2" "$3" ;;
-				clear) [ $# -ge 2 ] || die "использование: drob lists clear <engine> <user|exclude|ip>"; lists_clear "$1" "$2" ;;
-				*) die "lists show|add|clear" ;;
+				add) [ $# -ge 3 ] || die "использование: drob lists add <engine> <user|exclude|ip|rkn> <value>"; lists_add "$1" "$2" "$3" ;;
+				clear) [ $# -ge 2 ] || die "использование: drob lists clear <engine> <user|exclude|ip|rkn>"; lists_clear "$1" "$2" ;;
+				update-rkn) refresh_rkn ;;
+				rkn)
+					[ $# -ge 2 ] || die "использование: drob lists rkn <engine> <on|off>"
+					local re="$1" ra="$2"
+					case "$re" in zapret) rkn_z1_apply "$ra" ;; zapret2) rkn_z2_apply "$ra" ;; *) die "движок должен быть zapret или zapret2" ;; esac
+					;;
+				*) die "lists show|add|clear|update-rkn|rkn" ;;
 			esac
 			;;
 		blobs) [ $# -ge 1 ] || die "укажите движок"; blobs_show "$1" ;;
@@ -3793,7 +5032,23 @@ main() {
 				show) [ $# -ge 1 ] || die "укажите движок"; settings_show "$1" ;;
 				ports) [ $# -ge 3 ] || die "использование: drob settings ports <engine> <tcp> <udp>"; settings_ports "$1" "$2" "$3" ;;
 				ipv6) [ $# -ge 2 ] || die "использование: drob settings ipv6 <engine> <on|off>"; settings_ipv6 "$1" "$2" ;;
-				*) die "settings show|ports|ipv6" ;;
+				branch)
+					if [ $# -ge 1 ]; then
+						case "$1" in dev|main) drob_setting_set branch "$1"; ok "Ветка обновлений: $1" ;; *) die "ветка должна быть dev или main" ;; esac
+					else self_branch; echo; fi
+					;;
+				auto-update)
+					if [ $# -ge 1 ]; then
+						case "$1" in on|1) drob_setting_set auto_update 1 ;; off|0) drob_setting_set auto_update 0 ;; *) die "укажите on или off" ;; esac
+					else drob_setting_get auto_update 1; echo; fi
+					;;
+				auto-data)
+					if [ $# -ge 1 ]; then
+						case "$1" in on|1) drob_setting_set auto_data 1 ;; off|0) drob_setting_set auto_data 0 ;; *) die "укажите on или off" ;; esac
+					else drob_setting_get auto_data 1; echo; fi
+					;;
+				""|drob) show_drob_settings ;;
+				*) die "settings show|ports|ipv6|branch|auto-update|auto-data" ;;
 			esac
 			;;
 		backup) [ $# -ge 1 ] || die "укажите движок"; backup_engine "$1" ;;
