@@ -30,6 +30,7 @@ assert_contains() { # haystack needle message
 }
 
 . "$TEST_TMP/lib.sh"
+init_colors
 DROB_TMP="$TEST_TMP/tmp"
 DROB_Z2_CONFIG="$TEST_TMP/zapret2.conf"
 export DROB_TMP DROB_Z2_CONFIG
@@ -100,6 +101,165 @@ test_profiles() {
 }
 
 test_profiles
+
+assert_line_has() { # output needle message
+	case "$1" in
+		*"$2"*) echo "ok: $3" ;;
+		*) echo "FAIL: $3: [$2] not found in output"; FAILS=$((FAILS + 1)) ;;
+	esac
+}
+assert_line_lacks() {
+	case "$1" in
+		*"$2"*) echo "FAIL: $3: [$2] unexpectedly present"; FAILS=$((FAILS + 1)) ;;
+		*) echo "ok: $3" ;;
+	esac
+}
+
+test_desired_sections() {
+	local orig="Discord_fixed discord_media_fixed Yt discord_udp Youtube_UDP V_circular games_tcp games_udp"
+	local out
+	out="$(z2_desired_sections "$orig" v7 KEEP Discord_MAIN_v1)"
+	assert_line_has "$out" "v7" "desired: новый general_tls v7"
+	assert_line_has "$out" "Yt" "desired: KEEP youtube_tls Yt"
+	assert_line_has "$out" "Discord_MAIN_v1" "desired: новый discord_main"
+	assert_line_lacks "$out" "V_circular" "desired: старый general_tls заменён на v7"
+	assert_line_lacks "$out" "Discord_fixed" "desired: старый discord_main не должен попасть при замене"
+	assert_line_has "$out" "discord_media_fixed" "desired: discord_media сохранён"
+	assert_line_has "$out" "discord_udp" "desired: discord_voice сохранён"
+	assert_line_has "$out" "Youtube_UDP" "desired: youtube_quic сохранён"
+	assert_line_has "$out" "games_tcp" "desired: games_tcp сохранён"
+	assert_line_has "$out" "games_udp" "desired: games_udp сохранён"
+
+	out="$(z2_desired_sections "v7" KEEP KEEP KEEP)"
+	assert_line_has "$out" "v7" "desired KEEP: исходный v7 сохранён"
+	assert_line_has "$out" "Youtube_UDP" "desired fallback: youtube_quic"
+	assert_line_has "$out" "discord_media_fixed" "desired fallback: discord_media"
+	assert_line_has "$out" "discord_udp" "desired fallback: discord_voice"
+	assert_line_has "$out" "games_tcp" "desired fallback: games_tcp"
+	assert_line_has "$out" "games_udp" "desired fallback: games_udp"
+}
+
+test_smart_eval_profile() {
+	# Заглушки: кандидаты v1/v2/v3 из встроенного конфига — general_tls.
+	z2_sections() { printf 'v1\nv2\nv3\n'; }
+	engine_strategy_set() { printf '%s\n' "$2" > "$TEST_TMP/current"; return 0; }
+	sleep() { :; }
+	probe_urls() {
+		local list="$1" log="$2" cur sc
+		cur="$(cat "$TEST_TMP/current" 2>/dev/null)"
+		case "$cur" in
+			v1) sc="10/12" ;;
+			v2) sc="11/12" ;;
+			v3) sc="12/12" ;;
+			*) sc="0/12" ;;
+		esac
+		printf '[ OK ] a\n[FAIL] b (%s)\n' "$cur" > "$log"
+		printf '%s' "$sc"
+	}
+	printf 'a|https://a/\nb|https://b/\nc|https://c/\nd|https://d/\ne|https://e/\nf|https://f/\ng|https://g/\nh|https://h/\ni|https://i/\nj|https://j/\nk|https://k/\nl|https://l/\n' > "$TEST_TMP/urls12.txt"
+	: > "$TEST_TMP/eval.log"
+	: > "$TEST_TMP/eval.res"
+	smart_eval_profile general_tls "$TEST_TMP/urls12.txt" 8 8 "$TEST_TMP/eval.log" "$TEST_TMP/eval.res"
+	local res; res="$(cat "$TEST_TMP/eval.res")"
+	assert_eq "$res" "v3 12 12 12/12 1" "smart_eval выбирает v3 при улучшении >= порога"
+
+	: > "$TEST_TMP/eval.log"; : > "$TEST_TMP/eval.res"
+	smart_eval_profile general_tls "$TEST_TMP/urls12.txt" 11 8 "$TEST_TMP/eval.log" "$TEST_TMP/eval.res"
+	res="$(cat "$TEST_TMP/eval.res")"
+	assert_eq "$res" "v3 12 12 12/12 0" "smart_eval не меняет при выигрыше меньше порога"
+
+	# Вернуть настоящие функции не нужно: следующие тесты используют свои заглушки.
+}
+
+test_desired_sections
+test_smart_eval_profile
+
+test_smart_autopick_flow() {
+	local out logf
+	rm -f "$TEST_TMP/desired" "$TEST_TMP/state" "$TEST_TMP/mode"
+	DROB_TEST_DOMAINS="a.test b.test c.test d.test"
+	DROB_TEST_NO_FETCH=1
+	DROB_TEST_PARALLEL=2
+	export DROB_TEST_DOMAINS DROB_TEST_NO_FETCH DROB_TEST_PARALLEL
+	z2_sections() {
+		printf '%s\n' V_circular v1 v2 Yt Yv05 Yv06 Discord_fixed Discord_MAIN_v1 discord_media_fixed discord_udp Youtube_UDP games_tcp games_udp
+	}
+	engine_installed() { return 0; }
+	engine_strategy_current() {
+		if [ -f "$TEST_TMP/desired" ]; then
+			tr '\n' ',' < "$TEST_TMP/desired" | sed 's/,$//'
+		else
+			printf 'Discord_fixed,discord_media_fixed,Yt,discord_udp,Youtube_UDP,V_circular,games_tcp,games_udp\n'
+		fi
+	}
+	engine_strategy_display() { engine_strategy_current "$1" | tr ',' '+'; }
+	engine_strategy_set() { printf '%s' "$2" > "$TEST_TMP/state"; return 0; }
+	engine_running() { return 0; }
+	engine_stop() { printf 'stopped' > "$TEST_TMP/state"; return 0; }
+	engine_start() { printf 'current' > "$TEST_TMP/state"; return 0; }
+	engine_restart() { return 0; }
+	sleep() { :; }
+	uci_sync_engine() { :; }
+	z2_apply_desired() { printf '%s\n' "$1" > "$TEST_TMP/desired"; printf 'applied' > "$TEST_TMP/state"; return 0; }
+	probe_urls() {
+		local list="$1" log="$2" st grp s i
+		st="$(cat "$TEST_TMP/state" 2>/dev/null)"
+		case "$list" in
+			*test-urls-general*) grp=general ;;
+			*test-urls-youtube*) grp=youtube ;;
+			*test-urls-discord*) grp=discord ;;
+			*) grp=general ;;
+		esac
+		if [ -f "$TEST_TMP/mode" ] && [ "$(cat "$TEST_TMP/mode")" = allopen ]; then
+			case "$st" in stopped|current) s=4 ;; *) s=1 ;; esac
+		else
+			case "$st" in
+				stopped) s=1 ;;
+				current) case "$grp" in general) s=2 ;; youtube) s=1 ;; discord) s=1 ;; esac ;;
+				v1) s=2 ;;
+				v2) s=4 ;;
+				Yv05) s=3 ;;
+				Yv06) s=2 ;;
+				Discord_MAIN_v1) s=3 ;;
+				Discord_fixed) s=2 ;;
+				*) s=1 ;;
+			esac
+		fi
+		: > "$log"
+		i=1
+		while [ "$i" -le 4 ]; do
+			if [ "$i" -le "$s" ]; then printf '[ OK ] h%s\n' "$i" >> "$log"; else printf '[FAIL] h%s (dns)\n' "$i" >> "$log"; fi
+			i=$((i + 1))
+		done
+		printf '%s/4' "$s"
+	}
+	printf 'current' > "$TEST_TMP/state"
+	: > "$TEST_TMP/flow.out"
+	z2_smart_autopick "" >> "$TEST_TMP/flow.out" 2>&1
+	out="$(cat "$TEST_TMP/desired" 2>/dev/null)"
+	assert_line_has "$out" "v2" "smart flow: выбран общий v2"
+	assert_line_has "$out" "Yv05" "smart flow: выбран YouTube Yv05"
+	assert_line_has "$out" "Discord_MAIN_v1" "smart flow: выбран Discord_MAIN_v1"
+	assert_line_has "$out" "discord_media_fixed" "smart flow: discord_media сохранён"
+	assert_line_has "$out" "discord_udp" "smart flow: discord_voice сохранён"
+	assert_line_has "$out" "Youtube_UDP" "smart flow: youtube_quic сохранён"
+	assert_line_has "$out" "games_tcp" "smart flow: games_tcp сохранён"
+	assert_line_has "$out" "games_udp" "smart flow: games_udp сохранён"
+	assert_line_lacks "$out" "V_circular" "smart flow: старый general заменён"
+	assert_line_lacks "$out" "Discord_fixed" "smart flow: старый discord заменён"
+	assert_line_lacks "$out" "Yt" "smart flow: старый youtube заменён"
+
+	# Если всё открывается без Zapret2 — конфиг не применяем.
+	rm -f "$TEST_TMP/desired"
+	printf allopen > "$TEST_TMP/mode"
+	printf current > "$TEST_TMP/state"
+	z2_smart_autopick "" >> "$TEST_TMP/flow.out" 2>&1
+	assert_eq "$([ -f "$TEST_TMP/desired" ] && echo exists || echo absent)" "absent" "smart flow: контроль 100% — без изменений"
+	logf="$TEST_TMP/tmp/autopick-zapret2.log"
+	assert_eq "$([ -s "$logf" ] && echo yes || echo no)" "yes" "smart flow: журнал записан"
+}
+
+test_smart_autopick_flow
 
 if [ "$FAILS" -ne 0 ]; then
 	echo "FAILURES: $FAILS"

@@ -2225,6 +2225,10 @@ test_print_urls() {
 	wrap_text "$pref" "$cont" "$labels" "$pw"
 }
 
+z2_config_sections() {
+	awk '/^config strategy /{ n = split($0, a, sprintf("%c", 39)); if (n >= 2) print a[2] }' "$DROB_Z2_CONFIG" 2>/dev/null
+}
+
 z2_strategy_block() {
 	awk -v want="$1" '
 		BEGIN { q = sprintf("%c", 39) }
@@ -2347,6 +2351,339 @@ smart_need() {
 	n=$((n * 5 / 100))
 	[ "$n" -lt 2 ] && n=2
 	printf '%s' "$n"
+}
+
+z2_desired_sections() {
+	local orig="$1" dg="$2" dy="$3" dd="$4" s p desired="" fb avail has
+	avail=" $(z2_config_sections | tr '\n' ' ') "
+	for s in $orig; do
+		p="$(strategy_profile zapret2 "$s")"
+		case "$p" in
+			general_tls)
+				[ "$dg" = KEEP ] || continue
+				;;
+			youtube_tls)
+				[ "$dy" = KEEP ] || continue
+				;;
+			discord_main)
+				[ "$dd" = KEEP ] || continue
+				;;
+		esac
+		case " $desired " in *" $s "*) ;; *) desired="${desired:+$desired }$s" ;; esac
+	done
+	if [ "$dg" != KEEP ] && [ -n "$dg" ]; then
+		case " $desired " in *" $dg "*) ;; *) desired="${desired:+$desired }$dg" ;; esac
+	fi
+	if [ "$dy" != KEEP ] && [ -n "$dy" ]; then
+		case " $desired " in *" $dy "*) ;; *) desired="${desired:+$desired }$dy" ;; esac
+	fi
+	if [ "$dd" != KEEP ] && [ -n "$dd" ]; then
+		case " $desired " in *" $dd "*) ;; *) desired="${desired:+$desired }$dd" ;; esac
+	fi
+	for p in youtube_quic discord_media discord_voice games_tcp games_udp; do
+		has=0
+		for s in $desired; do
+			[ "$(strategy_profile zapret2 "$s")" = "$p" ] && { has=1; break; }
+		done
+		[ "$has" = 1 ] && continue
+		fb="$(profile_fallback "$p")"
+		[ -n "$fb" ] || continue
+		case "$avail" in *" $fb "*) ;; *) continue ;; esac
+		case " $desired " in *" $fb "*) ;; *) desired="${desired:+$desired }$fb" ;; esac
+	done
+	for s in $desired; do printf '%s\n' "$s"; done
+}
+
+smart_eval_profile() {
+	local prof="$1" urls="$2" cur_ok="$3" ctrl_ok="$4" log="$5" res="$6"
+	local c s sc glog best="" bestok=0 bestfrac="" bestlog idx=0 ncands=0 cands="" ok total need sel=0
+	mkdir -p "$DROB_TMP"
+	for s in $(z2_sections); do
+		[ "$(strategy_profile zapret2 "$s")" = "$prof" ] || continue
+		cands="$cands $s"
+		ncands=$((ncands + 1))
+	done
+	bestlog="$DROB_TMP/smart-best-$prof.log"
+	if [ "$ncands" = 0 ]; then
+		info "Профиль «$(profile_label "$prof")»: нет готовых стратегий"
+		printf '%s 0 0 0/0 0\n' "-" > "$res"
+		return 0
+	fi
+	info "Профиль «$(profile_label "$prof")»: кандидатов $ncands"
+	for c in $cands; do
+		idx=$((idx + 1))
+		info "Проверяем $c [$(profile_label "$prof"), $idx/$ncands]…"
+		if ! DROB_QUIET=1 DROB_NO_RESTART=0 engine_strategy_set zapret2 "$c" >/dev/null 2>&1; then
+			err "$c: не применилась"
+			printf '%s\tошибка\n' "$c" >> "$log"
+			continue
+		fi
+		sleep 1
+		glog="$DROB_TMP/smart-detail.$$.$idx"
+		sc="$(probe_urls "$urls" "$glog")"
+		{
+			printf '\n=== %s [%s, %s] ===\n' "$c" "$(profile_label "$prof")" "$sc"
+			cat "$glog" 2>/dev/null
+		} >> "$log"
+		test_print_score "$c [$(profile_label "$prof")]" "$sc"
+		ok="${sc%%/*}"
+		if [ "${ok:-0}" -gt "${bestok:-0}" ]; then
+			best="$c"
+			bestok="$ok"
+			bestfrac="$sc"
+			cp -f "$glog" "$bestlog" 2>/dev/null || true
+		fi
+		rm -f "$glog"
+	done
+	total="$(test_url_count "$urls")"
+	need="$(smart_need "$total")"
+	if [ -n "$best" ] && [ "${bestok:-0}" -ge $((cur_ok + need)) ] && [ "${bestok:-0}" -ge $((ctrl_ok + need)) ]; then
+		sel=1
+	fi
+	if [ -n "$best" ]; then
+		printf '%s %s %s %s %s\n' "$best" "$bestok" "$total" "$bestfrac" "$sel" > "$res"
+	else
+		printf '%s 0 %s 0/0 0\n' "-" "$total" > "$res"
+	fi
+}
+
+z2_apply_desired() {
+	local desired="$1" flat s deleted=0
+	flat=" $(printf '%s' "$desired" | tr '\n' ' ') "
+	for s in $(z2_sections | grep '^drob_auto_' 2>/dev/null); do
+		case "$flat" in
+			*" $s "*) ;;
+			*) uci -q delete "zapret2.$s" 2>/dev/null || true; deleted=1 ;;
+		esac
+	done
+	[ "$deleted" = 1 ] && uci commit zapret2 2>/dev/null || true
+	for s in $(z2_sections); do
+		case "$flat" in
+			*" $s "*) uci set "zapret2.$s.enabled=1" 2>/dev/null || true ;;
+			*) uci set "zapret2.$s.enabled=0" 2>/dev/null || true ;;
+		esac
+	done
+	uci commit zapret2 2>/dev/null || true
+	uci_sync_engine
+	engine_restart >/dev/null 2>&1 || warn "служба Zapret2 не перезапустилась"
+	return 0
+}
+
+smart_restore_backup() {
+	trap - INT TERM HUP 2>/dev/null || true
+	if [ -n "${SMART_BAK:-}" ] && [ -f "$SMART_BAK" ]; then
+		cp -f "$SMART_BAK" "$DROB_Z2_CONFIG" 2>/dev/null || true
+		rm -f "$SMART_BAK"
+	fi
+	SMART_BAK=""
+	uci_sync_engine 2>/dev/null || true
+	if [ "${SMART_WAS_RUNNING:-1}" = 1 ]; then
+		engine_restart >/dev/null 2>&1 || true
+	else
+		engine_stop >/dev/null 2>&1 || true
+	fi
+}
+
+smart_abort_restore() {
+	smart_restore_backup
+	exit 130
+}
+
+z2_smart_autopick() {
+	local mode="${1:-}" with_synth=0 log bak orig_enabled was_running=0
+	local url_general url_youtube url_discord total_general total_youtube total_discord
+	local ctrl_frac_general ctrl_frac_youtube ctrl_frac_discord
+	local ctrl_ok_general=0 ctrl_ok_youtube=0 ctrl_ok_discord=0
+	local cur_frac_general cur_frac_youtube cur_frac_discord
+	local cur_ok_general=0 cur_ok_youtube=0 cur_ok_discord=0
+	local act_general=0 act_youtube=0 act_discord=0
+	local dec_general=KEEP dec_youtube=KEEP dec_discord=KEEP
+	local selfrac_general="" selfrac_youtube="" selfrac_discord=""
+	local top_general="" top_youtube="" top_discord=""
+	local topok_general=0 topok_youtube=0 topok_discord=0
+	local topfrac_general="" topfrac_youtube="" topfrac_discord=""
+	local grp prof urls cur_ok ctrl_ok cur_frac ctrl_frac res e1 e2 e3 e4 e5 bname evaluated_any=0 desired s p
+	[ "$mode" = all ] && with_synth=1
+	set_engine zapret2
+	engine_installed || die "Zapret2 не установлен"
+	mkdir -p "$DROB_TMP"
+	log="$DROB_TMP/autopick-zapret2.log"
+	: > "$log"
+	[ -f "$DROB_Z2_CONFIG" ] || die "не найден $DROB_Z2_CONFIG"
+	bak="$DROB_TMP/smart-zapret2.bak"
+	cp -f "$DROB_Z2_CONFIG" "$bak" || die "не удалось сохранить бэкап конфигурации"
+	SMART_BAK="$bak"
+	if engine_running; then was_running=1; SMART_WAS_RUNNING=1; else SMART_WAS_RUNNING=0; fi
+	trap 'smart_abort_restore' INT TERM HUP
+	orig_enabled="$(engine_strategy_current zapret2 | tr ',' ' ')"
+	heading "Умный подбор Zapret2"
+	kv "Кандидатов" "$(z2_sections | grep -c . 2>/dev/null || echo 0)"
+	kv_chain "Текущая" "$(engine_strategy_display zapret2)"
+
+	info "Готовим домены для тестирования…"
+	total_general="$(test_prepare_group general)"
+	url_general="$(test_urls_path general)"
+	total_youtube="$(test_prepare_group youtube)"
+	url_youtube="$(test_urls_path youtube)"
+	total_discord="$(test_prepare_group discord)"
+	url_discord="$(test_urls_path discord)"
+	printf '  %b%s%b\n' "$BOLD" "основные" "$RST"
+	test_print_urls "$url_general"
+	printf '  %b%s%b\n' "$BOLD" "YouTube" "$RST"
+	test_print_urls "$url_youtube"
+	printf '  %b%s%b\n' "$BOLD" "Discord" "$RST"
+	test_print_urls "$url_discord"
+
+	info "Контрольный тест без Zapret2…"
+	engine_stop >/dev/null 2>&1 || true
+	ctrl_frac_general="$(probe_urls "$url_general" "$DROB_TMP/smart-ctrl-general.log")"
+	ctrl_ok_general="${ctrl_frac_general%%/*}"
+	test_print_score "Контроль [основные · без Zapret2]" "$ctrl_frac_general"
+	{
+		printf '\n=== Контроль [основные] %s ===\n' "$ctrl_frac_general"
+		cat "$DROB_TMP/smart-ctrl-general.log" 2>/dev/null
+	} >> "$log"
+	ctrl_frac_youtube="$(probe_urls "$url_youtube" "$DROB_TMP/smart-ctrl-youtube.log")"
+	ctrl_ok_youtube="${ctrl_frac_youtube%%/*}"
+	test_print_score "Контроль [YouTube · без Zapret2]" "$ctrl_frac_youtube"
+	{
+		printf '\n=== Контроль [YouTube] %s ===\n' "$ctrl_frac_youtube"
+		cat "$DROB_TMP/smart-ctrl-youtube.log" 2>/dev/null
+	} >> "$log"
+	ctrl_frac_discord="$(probe_urls "$url_discord" "$DROB_TMP/smart-ctrl-discord.log")"
+	ctrl_ok_discord="${ctrl_frac_discord%%/*}"
+	test_print_score "Контроль [Discord · без Zapret2]" "$ctrl_frac_discord"
+	{
+		printf '\n=== Контроль [Discord] %s ===\n' "$ctrl_frac_discord"
+		cat "$DROB_TMP/smart-ctrl-discord.log" 2>/dev/null
+	} >> "$log"
+	engine_start >/dev/null 2>&1 || engine_restart >/dev/null 2>&1 || true
+
+	if [ "$total_general" -gt 0 ] && [ "$ctrl_ok_general" -lt "$total_general" ]; then
+		act_general=1
+	else
+		info "Основные TLS: без Zapret2 доступно $ctrl_frac_general — профиль не трогаем"
+	fi
+	if [ "$total_youtube" -gt 0 ] && [ "$ctrl_ok_youtube" -lt "$total_youtube" ]; then
+		act_youtube=1
+	else
+		info "YouTube TLS: без Zapret2 доступно $ctrl_frac_youtube — профиль не трогаем"
+	fi
+	if [ "$total_discord" -gt 0 ] && [ "$ctrl_ok_discord" -lt "$total_discord" ]; then
+		act_discord=1
+	else
+		info "Discord основной: без Zapret2 доступно $ctrl_frac_discord — профиль не трогаем"
+	fi
+
+	if [ "$act_general" = 1 ]; then
+		cur_frac_general="$(probe_urls "$url_general" "$DROB_TMP/smart-current-general.log")"
+		cur_ok_general="${cur_frac_general%%/*}"
+		test_print_score "Текущая [основные] (без Zapret2: $ctrl_frac_general)" "$cur_frac_general"
+		{
+			printf '\n=== Текущая [основные] %s (без Zapret2 %s) ===\n' "$cur_frac_general" "$ctrl_frac_general"
+			cat "$DROB_TMP/smart-current-general.log" 2>/dev/null
+		} >> "$log"
+		if [ "$cur_ok_general" = "$total_general" ]; then
+			info "Основные TLS: текущая конфигурация открывает все домены — профиль не трогаем"
+			act_general=0
+		fi
+	else
+		cur_frac_general="$ctrl_frac_general"
+		cur_ok_general="$ctrl_ok_general"
+	fi
+	if [ "$act_youtube" = 1 ]; then
+		cur_frac_youtube="$(probe_urls "$url_youtube" "$DROB_TMP/smart-current-youtube.log")"
+		cur_ok_youtube="${cur_frac_youtube%%/*}"
+		test_print_score "Текущая [YouTube] (без Zapret2: $ctrl_frac_youtube)" "$cur_frac_youtube"
+		{
+			printf '\n=== Текущая [YouTube] %s (без Zapret2 %s) ===\n' "$cur_frac_youtube" "$ctrl_frac_youtube"
+			cat "$DROB_TMP/smart-current-youtube.log" 2>/dev/null
+		} >> "$log"
+		if [ "$cur_ok_youtube" = "$total_youtube" ]; then
+			info "YouTube TLS: текущая конфигурация открывает все домены — профиль не трогаем"
+			act_youtube=0
+		fi
+	else
+		cur_frac_youtube="$ctrl_frac_youtube"
+		cur_ok_youtube="$ctrl_ok_youtube"
+	fi
+	if [ "$act_discord" = 1 ]; then
+		cur_frac_discord="$(probe_urls "$url_discord" "$DROB_TMP/smart-current-discord.log")"
+		cur_ok_discord="${cur_frac_discord%%/*}"
+		test_print_score "Текущая [Discord] (без Zapret2: $ctrl_frac_discord)" "$cur_frac_discord"
+		{
+			printf '\n=== Текущая [Discord] %s (без Zapret2 %s) ===\n' "$cur_frac_discord" "$ctrl_frac_discord"
+			cat "$DROB_TMP/smart-current-discord.log" 2>/dev/null
+		} >> "$log"
+		if [ "$cur_ok_discord" = "$total_discord" ]; then
+			info "Discord основной: текущая конфигурация открывает все домены — профиль не трогаем"
+			act_discord=0
+		fi
+	else
+		cur_frac_discord="$ctrl_frac_discord"
+		cur_ok_discord="$ctrl_ok_discord"
+	fi
+
+	for grp in general youtube discord; do
+		case "$grp" in
+			general) prof=general_tls; [ "$act_general" = 1 ] || continue; urls="$url_general"; cur_ok="$cur_ok_general"; ctrl_ok="$ctrl_ok_general"; cur_frac="$cur_frac_general"; ctrl_frac="$ctrl_frac_general" ;;
+			youtube) prof=youtube_tls; [ "$act_youtube" = 1 ] || continue; urls="$url_youtube"; cur_ok="$cur_ok_youtube"; ctrl_ok="$ctrl_ok_youtube"; cur_frac="$cur_frac_youtube"; ctrl_frac="$ctrl_frac_youtube" ;;
+			discord) prof=discord_main; [ "$act_discord" = 1 ] || continue; urls="$url_discord"; cur_ok="$cur_ok_discord"; ctrl_ok="$ctrl_ok_discord"; cur_frac="$cur_frac_discord"; ctrl_frac="$ctrl_frac_discord" ;;
+		esac
+		res="$DROB_TMP/smart-eval-$grp.res"
+		evaluated_any=1
+		smart_eval_profile "$prof" "$urls" "$cur_ok" "$ctrl_ok" "$log" "$res"
+		e1=""; e2=0; e3=0; e4="0/0"; e5=0
+		read -r e1 e2 e3 e4 e5 < "$res" || true
+		[ "$e1" = "-" ] && e1=""
+		case "$grp" in
+			general)
+				top_general="$e1"; topok_general="$e2"; topfrac_general="$e4"; bname="$e1"
+				if [ "$e5" = 1 ]; then dec_general="$bname"; selfrac_general="$e4"; else dec_general=KEEP; fi
+				;;
+			youtube)
+				top_youtube="$e1"; topok_youtube="$e2"; topfrac_youtube="$e4"; bname="$e1"
+				if [ "$e5" = 1 ]; then dec_youtube="$bname"; selfrac_youtube="$e4"; else dec_youtube=KEEP; fi
+				;;
+			discord)
+				top_discord="$e1"; topok_discord="$e2"; topfrac_discord="$e4"; bname="$e1"
+				if [ "$e5" = 1 ]; then dec_discord="$bname"; selfrac_discord="$e4"; else dec_discord=KEEP; fi
+				;;
+		esac
+		if [ "$e5" = 1 ]; then
+			ok "Выбран $bname для «$(profile_label "$prof")»: $e4 (текущая $cur_frac, без Zapret2 $ctrl_frac)"
+		elif [ -n "$bname" ]; then
+			info "Профиль «$(profile_label "$prof")»: оставляем как есть (лучший $bname: $e4)"
+		else
+			info "Профиль «$(profile_label "$prof")»: подходящих кандидатов нет — оставляем как есть"
+		fi
+	done
+
+	if [ "$evaluated_any" = 0 ]; then
+		info "Изменения не требуются — конфигурация оставлена без изменений"
+		info "Журнал: $log"
+		SMART_BAK=""
+		rm -f "$bak"
+		trap - INT TERM HUP 2>/dev/null || true
+		return 0
+	fi
+
+	desired="$(z2_desired_sections "$orig_enabled" "$dec_general" "$dec_youtube" "$dec_discord")"
+	info "Применяем композит…"
+	z2_apply_desired "$desired" || {
+		smart_restore_backup
+		return 1
+	}
+	SMART_BAK=""
+	rm -f "$bak"
+	trap - INT TERM HUP 2>/dev/null || true
+	heading "Итог умного подбора"
+	kv_chain "Стратегия" "$(engine_strategy_display zapret2)"
+	[ "$dec_general" = KEEP ] && info "Общие TLS: оставлено как есть" || ok "Общие TLS: $dec_general ($selfrac_general)"
+	[ "$dec_youtube" = KEEP ] && info "YouTube TLS: оставлено как есть" || ok "YouTube TLS: $dec_youtube ($selfrac_youtube)"
+	[ "$dec_discord" = KEEP ] && info "Discord основной: оставлено как есть" || ok "Discord основной: $dec_discord ($selfrac_discord)"
+	info "Журнал: $log"
+	return 0
 }
 
 probe_entry() {
@@ -2483,6 +2820,10 @@ autopick_engine() {
 	local groups="" cnt
 	set_engine "$e"
 	engine_installed || die "$E_LABEL не установлен"
+	if [ "$e" = zapret2 ]; then
+		z2_smart_autopick "$mode"
+		return $?
+	fi
 	mkdir -p "$DROB_TMP"
 	log="$DROB_TMP/autopick-$e.log"
 	: > "$log"
